@@ -1,0 +1,67 @@
+# ── Go ─────────────────────────────────────────────────────────────────
+/bin/
+*.exe
+*.test
+*.out
+coverage.*
+go.work
+go.work.sum
+
+# ── Rust ───────────────────────────────────────────────────────────────
+# Cargo.lock IS tracked on purpose: the agent is a binary, its builds must be reproducible.
+target/
+
+# ── TypeScript (web UI) ────────────────────────────────────────────────
+node_modules/
+dist/
+*.tsbuildinfo
+
+# ── Kubernetes ─────────────────────────────────────────────────────────
+kubeconfig
+kubeconfig*
+*.kubeconfig
+.kube/
+# Plaintext secrets. Encrypted ones (SOPS, Sealed Secrets) are allowed and must
+# carry an explicit suffix: *.sops.yaml or *-sealed.yaml
+*.secret.yaml
+*.secret.yml
+secrets.yaml
+secrets.yml
+!*.sops.yaml
+!*-sealed.yaml
+
+# ── Cloud, S3 and encryption keys ──────────────────────────────────────
+.env
+.env.*
+!.env.example
+.envrc
+!.envrc.example
+.direnv/
+credentials
+*.credentials
+*_credentials
+*.agekey
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+!*.pub
+
+# ── Disk images from the prototypes and tests ──────────────────────────
+*.img
+*.qcow2
+*.raw
+
+# ── Working notes, not part of the product ─────────────────────────────
+.project/
+
+# ── OS and editors ─────────────────────────────────────────────────────
+.DS_Store
+._*
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

@@ -1,0 +1,25 @@
+# Guardrails that run before every commit.
+# Install with: pre-commit install
+# Refresh pinned versions with: pre-commit autoupdate
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: detect-private-key        # reject SSH or TLS private keys in the diff
+      - id: check-added-large-files   # reject large binaries, usually a disk image or an archive
+        args: [--maxkb=512]
+      - id: check-merge-conflict      # reject leftover <<<<<<< markers
+      - id: check-yaml                # reject syntactically invalid YAML
+        args: [--allow-multiple-documents]  # Kubernetes manifests group several objects per file
+      - id: end-of-file-fixer         # enforce a trailing newline
+      - id: trailing-whitespace       # strip trailing whitespace
+
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.0
+    hooks:
+      - id: gitleaks
+      - id: gitleaks
+        alias: gitleaks-history
+        name: gitleaks over the history
+        entry: gitleaks git --redact --verbose
+        stages: [manual]

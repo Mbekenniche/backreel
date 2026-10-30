@@ -1,0 +1,33 @@
+# Checks every pull request, and main after each merge. No job holds a secret.
+# Every action is pinned to a commit, its release in a comment.
+name: checks
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The hooks of .pre-commit-config.yaml, then gitleaks over the whole history.
+  pre-commit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install pre-commit
+        run: pipx install pre-commit==4.7.0
+      - name: Run the hooks
+        run: pre-commit run --all-files --show-diff-on-failure
+      - name: Scan the history for secrets
+        run: pre-commit run --hook-stage manual gitleaks-history --all-files
