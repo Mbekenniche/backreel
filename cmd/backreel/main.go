@@ -21,6 +21,6 @@ func newRootCmd() *cobra.Command {
 		SilenceUsage: true,
 	}
 	root.PersistentFlags().StringVar(&dir, "dir", "backreel-history", "directory of the history")
-	root.AddCommand(newRecordCmd(&dir), newHistoryCmd(&dir), newAtCmd(&dir), newDiffCmd(&dir))
+	root.AddCommand(newRecordCmd(&dir), newHistoryCmd(&dir), newAtCmd(&dir), newDiffCmd(&dir), newRestoreCmd(&dir))
 	return root
 }

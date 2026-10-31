@@ -13,8 +13,9 @@ func TestParseTime(t *testing.T) {
 	now := time.Date(2026, 10, 31, 15, 0, 0, 0, paris)
 	tests := map[string]time.Time{
 		"now":                  now,
+		"10s":                  now.Add(-10 * time.Second),
 		"-10s":                 now.Add(-10 * time.Second),
-		"-1h30m":               now.Add(-90 * time.Minute),
+		"1h30m":                now.Add(-90 * time.Minute),
 		"2026-10-27T14:32:07Z": time.Date(2026, 10, 27, 14, 32, 7, 0, time.UTC),
 		"14:32:07":             time.Date(2026, 10, 31, 14, 32, 7, 0, paris),
 		"14:32:07.250":         time.Date(2026, 10, 31, 14, 32, 7, 250e6, paris),
@@ -26,7 +27,7 @@ func TestParseTime(t *testing.T) {
 			t.Errorf("parseTime(%q) = %s, %v; want %s", in, got, err, want)
 		}
 	}
-	for _, in := range []string{"", "yesterday", "-ten", "25:00"} {
+	for _, in := range []string{"", "yesterday", "-ten", "10", "25:00"} {
 		if _, err := parseTime(in, now); err == nil {
 			t.Errorf("parseTime(%q) must fail", in)
 		}

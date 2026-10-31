@@ -83,8 +83,8 @@ func newAtCmd(dir *string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "at TIME",
 		Short:   "Show the objects as they were at TIME",
-		Long:    "Show the objects as they were at TIME: 2026-10-27T14:32:07Z, 14:32:07 (today, local time) or -10s (ten seconds ago).",
-		Example: "  backreel at 14:32:07 -n prod\n  backreel at -10s -n prod -o yaml",
+		Long:    "Show the objects as they were at TIME: 2026-10-27T14:32:07Z, 14:32:07 (today, local time) or 10s (ten seconds ago).",
+		Example: "  backreel at 14:32:07 -n prod\n  backreel at 10s -n prod -o yaml",
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			at, err := parseTime(args[0], time.Now())
@@ -170,7 +170,7 @@ func newDiffCmd(dir *string) *cobra.Command {
 					continue
 				}
 				fmt.Fprintf(out, "~ %s %s\n", kind, describe(c.Key))
-				d, err := unifiedDiff(c.Before, c.After, args[0], args[1])
+				d, err := unifiedDiff(c.Before, c.After, "at "+args[0], "at "+args[1])
 				if err != nil {
 					return err
 				}
@@ -199,8 +199,8 @@ func unifiedDiff(before, after json.RawMessage, from, to string) (string, error)
 	return difflib.GetUnifiedDiffString(difflib.UnifiedDiff{
 		A:        difflib.SplitLines(string(a)),
 		B:        difflib.SplitLines(string(b)),
-		FromFile: "at " + from,
-		ToFile:   "at " + to,
+		FromFile: from,
+		ToFile:   to,
 		Context:  3,
 	})
 }

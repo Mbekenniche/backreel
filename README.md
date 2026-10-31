@@ -23,6 +23,7 @@ bin/backreel record --context my-dev-cluster   # writes ./backreel-history until
 bin/backreel history deploy/api -n prod
 bin/backreel at 14:32:07 -n prod
 bin/backreel diff 14:30:00 14:32:07 -n prod
+bin/backreel restore -n prod --at 10s --context my-dev-cluster   # plan and dry run; --apply writes
 ```
 
 ## Status
@@ -36,7 +37,7 @@ bin/backreel diff 14:30:00 14:32:07 -n prod
 
 - [x] Every resource recorded through the API: keyframes, events, gaps
 - [x] `history`, `at` and `diff` read the history without a cluster
-- [ ] A namespace restored as it was, after a dry run and a diff
+- [x] A namespace restored as it was, after a dry run and a diff
 - [ ] Secrets encrypted, the history sent to S3
 
 ## License
