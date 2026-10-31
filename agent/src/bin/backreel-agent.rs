@@ -72,6 +72,11 @@ mod agent {
         /// Interval between two snapshots taken while the disk runs; 0 takes none.
         #[arg(long, default_value = "1h", value_parser = humantime::parse_duration)]
         snapshot_every: Duration,
+        /// Take no snapshot of the disk at all, not even the exact one at start: when the
+        /// journal leaves the directory as it is shipped, and replays start from keyframes
+        /// taken apart from it.
+        #[arg(long, conflicts_with = "snapshot_every")]
+        no_snapshots: bool,
         /// Serve the disk without journaling, to measure what the journal costs.
         #[arg(long)]
         no_journal: bool,
@@ -243,7 +248,12 @@ mod agent {
         // not taken over: the disk file may then lack writes that the journal holds.
         if let Some(j) = &journal {
             let unclean = !args.recover && j.last_kind().is_some_and(|k| k != Kind::Stop);
-            if unclean || snapshot::list(&args.journal_dir)?.is_empty() {
+            if unclean && args.no_snapshots {
+                log::warn!(
+                    "the last stop was not clean: the journal may hold writes the disk lacks"
+                );
+            }
+            if !args.no_snapshots && (unclean || snapshot::list(&args.journal_dir)?.is_empty()) {
                 let seq = j.next_seq();
                 let s = snapshot::take(&args.backing, &args.journal_dir, seq, now_ns, || Ok(seq))?;
                 let why = if unclean {
@@ -322,7 +332,7 @@ mod agent {
             });
         }
 
-        if !args.no_journal && !args.snapshot_every.is_zero() {
+        if !args.no_journal && !args.no_snapshots && !args.snapshot_every.is_zero() {
             let (shared, backing_path, dir, every) = (
                 shared.clone(),
                 args.backing.clone(),

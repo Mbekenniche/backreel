@@ -39,8 +39,9 @@ func newAgent(bin, volume string, p paths, disk int) *agent {
 	a := &agent{
 		volume: volume,
 		bin:    bin,
-		// Snapshots are left to the wrapped driver.
-		args: []string{"--backing", backing, "--journal-dir", journal, "--snapshot-every", "0",
+		// Snapshots are left to the wrapped driver: replays start from its keyframes, and
+		// the shipper empties the journal's directory.
+		args: []string{"--backing", backing, "--journal-dir", journal, "--no-snapshots",
 			"--ready-file", ready, "--control-socket", p.control()},
 		ready:  ready,
 		disk:   disk,
