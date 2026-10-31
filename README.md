@@ -51,6 +51,16 @@ Object Lock and a default retention, so that deleting the cluster, or the histor
 - [x] Secrets encrypted before they are written
 - [x] The history sent to S3, under Object Lock
 
+**Phase 2 — the block journal, outside Kubernetes**
+
+- [x] An agent that serves a ublk disk and journals every write, with a consistent point at each flush
+- [x] A replay tool that rebuilds the disk at an instant, from snapshots taken under load and the journal
+- [x] A witness test: PostgreSQL under load, rebuilt at random instants, with no row after the instant
+      and no corruption
+- [ ] The agent killed with `-9` under load
+- [ ] Hundreds of restores at random instants
+- [ ] Measures: latency, throughput, journal size per hour
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).

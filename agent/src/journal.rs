@@ -1,0 +1,338 @@
+//! The journal file: records one after the other, each a 40-byte header and, for a
+//! write, its data. A CRC covers both, so a record cut short by a crash is detected
+//! and the journal ends before it.
+//!
+//! Header, little-endian: magic u32, kind u8, 3 bytes of padding, seq u64, time_ns u64,
+//! offset u64, len u32, crc u32.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufReader, Read};
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAGIC: u32 = u32::from_le_bytes(*b"BRJ1");
+pub const HEADER_LEN: usize = 40;
+
+/// What a record holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// The data written at an offset of the disk.
+    Write = 1,
+    /// A point where the disk and the journal were durable: every record before it
+    /// is part of the consistent state.
+    Flush = 2,
+}
+
+/// The header of one record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub kind: Kind,
+    pub seq: u64,
+    /// Nanoseconds since the Unix epoch, when the record was written.
+    pub time_ns: u64,
+    pub offset: u64,
+    pub len: u32,
+}
+
+/// One record read back, with its place in the file.
+#[derive(Debug)]
+pub struct Record {
+    pub header: Header,
+    pub data: Vec<u8>,
+    /// Offset of the record in the journal file.
+    pub at: u64,
+}
+
+pub fn now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+fn encode(h: &Header, data: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(HEADER_LEN + data.len());
+    b.extend_from_slice(&MAGIC.to_le_bytes());
+    b.push(h.kind as u8);
+    b.extend_from_slice(&[0; 3]);
+    b.extend_from_slice(&h.seq.to_le_bytes());
+    b.extend_from_slice(&h.time_ns.to_le_bytes());
+    b.extend_from_slice(&h.offset.to_le_bytes());
+    b.extend_from_slice(&h.len.to_le_bytes());
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&b);
+    crc.update(data);
+    b.extend_from_slice(&crc.finalize().to_le_bytes());
+    b.extend_from_slice(data);
+    b
+}
+
+/// Appends records to a journal file. Each append is one pwrite at the end, so the
+/// records follow each other with no hole, in the order of the calls.
+pub struct Writer {
+    file: File,
+    end: u64,
+    next_seq: u64,
+}
+
+impl Writer {
+    /// Opens the journal in path, creating it if needed. The records after the last
+    /// valid one, cut short by a crash, are cut off; the numbering goes on after it.
+    pub fn open(path: &Path) -> io::Result<Writer> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let (end, last_seq) = scan(&file)?;
+        file.set_len(end)?;
+        Ok(Writer {
+            file,
+            end,
+            next_seq: last_seq + 1,
+        })
+    }
+
+    /// The sequence number the next record will take.
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// Takes the next sequence number, for a record appended later.
+    pub fn take_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        seq
+    }
+
+    /// Appends a record and returns its size in the journal.
+    pub fn append(&mut self, h: &Header, data: &[u8]) -> io::Result<u64> {
+        let rec = encode(h, data);
+        self.file.write_all_at(&rec, self.end)?;
+        self.end += rec.len() as u64;
+        Ok(rec.len() as u64)
+    }
+
+    /// Makes every record appended so far durable.
+    pub fn sync(&self) -> io::Result<()> {
+        self.file.sync_data()
+    }
+
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+}
+
+/// Finds the end of the valid records and the last sequence number.
+fn scan(file: &File) -> io::Result<(u64, u64)> {
+    let mut r = Reader::new(file.try_clone()?);
+    let mut last = (0, 0);
+    while let Some(rec) = r.next_record()? {
+        last.1 = rec.header.seq;
+    }
+    last.0 = r.offset;
+    Ok(last)
+}
+
+/// Reads a journal record by record, up to the first one that is incomplete or does
+/// not check out.
+pub struct Reader<R: Read> {
+    r: BufReader<R>,
+    offset: u64,
+    /// Set when reading stopped before the end of the file, on a damaged record.
+    pub damaged: bool,
+}
+
+impl<R: Read> Reader<R> {
+    pub fn new(r: R) -> Reader<R> {
+        Reader {
+            r: BufReader::with_capacity(1 << 20, r),
+            offset: 0,
+            damaged: false,
+        }
+    }
+
+    /// Offset after the last valid record read.
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// Returns the next valid record, or None at the end of the valid records.
+    pub fn next_record(&mut self) -> io::Result<Option<Record>> {
+        let mut h = [0u8; HEADER_LEN];
+        match read_full(&mut self.r, &mut h)? {
+            0 => return Ok(None),
+            n if n < HEADER_LEN => {
+                self.damaged = true;
+                return Ok(None);
+            }
+            _ => {}
+        }
+        let kind = match h[4] {
+            1 => Kind::Write,
+            2 => Kind::Flush,
+            _ => {
+                self.damaged = true;
+                return Ok(None);
+            }
+        };
+        let u64_at = |i: usize| u64::from_le_bytes(h[i..i + 8].try_into().unwrap());
+        let u32_at = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().unwrap());
+        if u32_at(0) != MAGIC {
+            self.damaged = true;
+            return Ok(None);
+        }
+        let header = Header {
+            kind,
+            seq: u64_at(8),
+            time_ns: u64_at(16),
+            offset: u64_at(24),
+            len: u32_at(32),
+        };
+        let data_len = if kind == Kind::Write {
+            header.len as usize
+        } else {
+            0
+        };
+        let mut data = vec![0u8; data_len];
+        if read_full(&mut self.r, &mut data)? < data_len {
+            self.damaged = true;
+            return Ok(None);
+        }
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(&h[..36]);
+        crc.update(&data);
+        if crc.finalize() != u32_at(36) {
+            self.damaged = true;
+            return Ok(None);
+        }
+        let at = self.offset;
+        self.offset += (HEADER_LEN + data_len) as u64;
+        Ok(Some(Record { header, data, at }))
+    }
+}
+
+fn read_full<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(&mut buf[n..])? {
+            0 => break,
+            k => n += k,
+        }
+    }
+    Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(seq: u64, offset: u64, data: &[u8]) -> (Header, Vec<u8>) {
+        (
+            Header {
+                kind: Kind::Write,
+                seq,
+                time_ns: seq * 1000,
+                offset,
+                len: data.len() as u32,
+            },
+            data.to_vec(),
+        )
+    }
+
+    #[test]
+    fn records_round_trip_and_numbering_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.bin");
+        let mut w = Writer::open(&path).unwrap();
+        for i in 0..3 {
+            let seq = w.take_seq();
+            let (h, d) = write(seq, i * 512, &[i as u8; 512]);
+            w.append(&h, &d).unwrap();
+        }
+        let seq = w.take_seq();
+        w.append(
+            &Header {
+                kind: Kind::Flush,
+                seq,
+                time_ns: 9,
+                offset: 0,
+                len: 0,
+            },
+            &[],
+        )
+        .unwrap();
+        drop(w);
+
+        let mut r = Reader::new(File::open(&path).unwrap());
+        let mut got = vec![];
+        while let Some(rec) = r.next_record().unwrap() {
+            got.push((rec.header.kind, rec.header.seq, rec.data.len()));
+        }
+        assert_eq!(
+            got,
+            vec![
+                (Kind::Write, 1, 512),
+                (Kind::Write, 2, 512),
+                (Kind::Write, 3, 512),
+                (Kind::Flush, 4, 0)
+            ]
+        );
+        assert!(!r.damaged);
+        assert_eq!(Writer::open(&path).unwrap().next_seq(), 5);
+    }
+
+    #[test]
+    fn a_record_cut_short_ends_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.bin");
+        let mut w = Writer::open(&path).unwrap();
+        for i in 0..2u64 {
+            let seq = w.take_seq();
+            let (h, d) = write(seq, 0, &[7; 4096]);
+            w.append(&h, &d).unwrap();
+            let _ = i;
+        }
+        drop(w);
+        // A crash in the middle of the second record.
+        let full = std::fs::metadata(&path).unwrap().len();
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(full - 100)
+            .unwrap();
+
+        let mut r = Reader::new(File::open(&path).unwrap());
+        assert_eq!(r.next_record().unwrap().unwrap().header.seq, 1);
+        assert!(r.next_record().unwrap().is_none());
+        assert!(r.damaged);
+
+        // Reopening cuts the damaged tail off and numbers on after the last valid record.
+        let w = Writer::open(&path).unwrap();
+        assert_eq!(w.next_seq(), 2);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            (HEADER_LEN + 4096) as u64
+        );
+    }
+
+    #[test]
+    fn a_flipped_bit_is_caught() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.bin");
+        let mut w = Writer::open(&path).unwrap();
+        let seq = w.take_seq();
+        let (h, d) = write(seq, 0, &[1; 512]);
+        w.append(&h, &d).unwrap();
+        drop(w);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[HEADER_LEN + 10] ^= 0x01;
+        std::fs::write(&path, &bytes).unwrap();
+        let mut r = Reader::new(File::open(&path).unwrap());
+        assert!(r.next_record().unwrap().is_none());
+        assert!(r.damaged);
+    }
+}
