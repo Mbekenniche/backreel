@@ -101,7 +101,15 @@ spec:
         - name: backreel-csi
           image: backreel-csi:dev
           imagePullPolicy: Never
-          args: [--node, --endpoint=unix:///csi/csi.sock, --wrapped-endpoint=unix:///wrapped/csi.sock]
+          args:
+            - --node
+            - --endpoint=unix:///csi/csi.sock
+            - --wrapped-endpoint=unix:///wrapped/csi.sock
+            - --to=s3://backreel/k3s
+          # The S3 gateway of the Mac, as the VM sees it. Its keys are in the Secret
+          # backreel-s3, made by hand: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
+          env: [{name: AWS_ENDPOINT_URL_S3, value: "http://192.168.5.2:7070"}]
+          envFrom: [{secretRef: {name: backreel-s3}}]
           securityContext: {privileged: true}
           volumeMounts:
             - {name: socket-dir, mountPath: /csi}

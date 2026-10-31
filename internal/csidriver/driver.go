@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,8 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"k8s.io/mount-utils"
 	"k8s.io/utils/exec"
+
+	"github.com/Mbekenniche/backreel/internal/remote"
 )
 
 // Config is what the driver is told at start.
@@ -41,6 +44,11 @@ type Config struct {
 	// WrappedDir is where the wrapped driver puts the block devices it publishes to this
 	// driver. The wrapped driver must see it at the same path.
 	WrappedDir string
+	// To is the s3://bucket/prefix the node ships the journals to; empty, they stay on
+	// the node.
+	To string
+	// S3Endpoint is the endpoint of the bucket; empty, it comes from the environment.
+	S3Endpoint string
 }
 
 // Driver serves the identity, controller and node services of backreel.
@@ -55,6 +63,7 @@ type Driver struct {
 	controller csi.ControllerClient
 	node       csi.NodeClient
 	mounter    *mount.SafeFormatAndMount
+	bucket     *remote.Bucket
 
 	mu     sync.Mutex
 	locks  map[string]*sync.Mutex
@@ -69,6 +78,12 @@ func New(cfg Config) (*Driver, error) {
 		return nil, fmt.Errorf("wrapped driver %s: %w", cfg.Wrapped, err)
 	}
 	d := newDriver(cfg, conn)
+	if cfg.Node && cfg.To != "" {
+		if d.bucket, err = remote.Open(cfg.To, cfg.S3Endpoint); err != nil {
+			conn.Close()
+			return nil, err
+		}
+	}
 	if cfg.Node {
 		if err := d.takeOver(); err != nil {
 			conn.Close()
@@ -116,6 +131,14 @@ func (d *Driver) Serve(ctx context.Context, endpoint string) error {
 		<-ctx.Done()
 		s.Stop()
 	}()
+	if d.bucket != nil {
+		if lock, err := d.bucket.Lock(ctx); err != nil {
+			slog.Warn("the journals can be deleted from the bucket", "to", d.cfg.To, "err", err)
+		} else {
+			slog.Info("shipping the journals", "to", d.cfg.To, "protection", lock)
+		}
+		go newShipper(d.bucket, filepath.Join(d.cfg.StateDir, "volumes")).run(ctx, 5*time.Second)
+	}
 	slog.Info("serving", "driver", d.cfg.Name, "endpoint", endpoint, "wrapped", d.cfg.Wrapped, "node", d.cfg.Node)
 	err = s.Serve(l)
 	d.conn.Close()

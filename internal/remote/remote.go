@@ -153,6 +153,33 @@ func (b *Bucket) segments(ctx context.Context) ([]string, error) {
 	return names, nil
 }
 
+// Within is the place of the bucket at prefix, below this one.
+func (b *Bucket) Within(prefix string) *Bucket {
+	return &Bucket{client: b.client, bucket: b.bucket, prefix: b.prefix + strings.Trim(prefix, "/") + "/"}
+}
+
+// Put sends the file at path to the bucket, as name below the prefix.
+func (b *Bucket) Put(ctx context.Context, name, path string) error {
+	// A bucket under Object Lock refuses an upload that carries no checksum.
+	opts := minio.PutObjectOptions{ContentType: "application/octet-stream", SendContentMd5: true}
+	_, err := b.client.FPutObject(ctx, b.bucket, b.prefix+name, path, opts)
+	return err
+}
+
+// Names lists the names of the objects below the prefix, deeper ones included, in order.
+func (b *Bucket) Names(ctx context.Context) ([]string, error) {
+	var names []string
+	opts := minio.ListObjectsOptions{Prefix: b.prefix, Recursive: true}
+	for obj := range b.client.ListObjects(ctx, b.bucket, opts) {
+		if obj.Err != nil {
+			return nil, obj.Err
+		}
+		names = append(names, strings.TrimPrefix(obj.Key, b.prefix))
+	}
+	slices.Sort(names)
+	return names, nil
+}
+
 // CacheDir is where Sync keeps a copy of this history on the reading machine.
 func (b *Bucket) CacheDir() (string, error) {
 	base, err := os.UserCacheDir()

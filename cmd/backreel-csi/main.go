@@ -27,6 +27,8 @@ func main() {
 	flag.StringVar(&cfg.StateDir, "state-dir", "/var/lib/backreel", "where the node keeps the journal of each volume")
 	flag.StringVar(&cfg.WrappedDir, "wrapped-dir", "/var/lib/kubelet/plugins/csi.backreel.dev/wrapped",
 		"where the wrapped driver publishes its block devices to this one; it must see it at the same path")
+	flag.StringVar(&cfg.To, "to", "", "ship the journals to s3://bucket/prefix (node)")
+	flag.StringVar(&cfg.S3Endpoint, "s3-endpoint", "", "S3 endpoint URL (default $AWS_ENDPOINT_URL_S3, $AWS_ENDPOINT_URL, or AWS)")
 	flag.Parse()
 	cfg.Version = version
 
