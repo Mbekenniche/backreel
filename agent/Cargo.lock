@@ -207,6 +207,7 @@ dependencies = [
  "crc32fast",
  "ctrlc",
  "env_logger",
+ "event-listener",
  "humantime",
  "io-uring",
  "libc",

@@ -60,8 +60,8 @@ Object Lock and a default retention, so that deleting the cluster, or the histor
 - [x] The agent killed with `-9` under load: a new agent takes the disk over in under a second, and no
       acknowledged write is lost
 - [x] Hundreds of restores at random instants: 510 across 5 kills, and not one acknowledged write lost
-- [x] Measures: latency, throughput, journal size per hour ([report](agent/MEASURES.md)). The journal
-      costs too much as it stands; the report says where, and what would cut it
+- [x] Measures: latency, throughput, journal size per hour ([report](agent/MEASURES.md)). With its
+      journal, a disk keeps 54% of the throughput it has without; the report says where the rest goes
 
 ## License
 

@@ -20,6 +20,7 @@ libc = "0.2"
 libublk = "=0.4.8"
 io-uring = "0.7"
 smol = "2"
+event-listener = "5"
 ctrlc = { version = "3", features = ["termination"] }
 
 [dev-dependencies]

@@ -8,7 +8,8 @@
 #
 # Runs on Linux with ublk_drv loaded, fio, PostgreSQL 16 and the agent built, as a user
 # allowed to sudo. Usage: bench.sh [seconds of pgbench] [rounds]
-# The raw results go to $WORK/results.tsv; a summary is printed at the end.
+# The raw results go to $WORK/results.tsv; a summary is printed at the end. CONFIGS
+# picks some of the disks only, as in CONFIGS=journal bench.sh 60 2.
 set -euo pipefail
 
 DURATION=${1:-60}
@@ -77,10 +78,11 @@ cpu() {
 mkdir -p "$WORK"
 echo -e "round\tconfig\tcommit_iops\tcommit_write_p50\tcommit_write_p99\tcommit_sync_p50\tcommit_sync_p99\trandwrite_iops\tseqwrite_mibs\ttps\tlat_p50_ms\tlat_p99_ms\ttransactions\tjournal_bytes\tdevice_bytes\tagent_cpu_s" \
   >"$WORK/results.tsv"
-CONFIGS=(native plain journal)
+read -r -a CONFIGS <<<"${CONFIGS:-native plain journal}"
+N=${#CONFIGS[@]}
 for round in $(seq "$ROUNDS"); do
-  for k in 0 1 2; do
-    config=${CONFIGS[$(((k + round - 1) % 3))]}
+  for k in $(seq 0 $((N - 1))); do
+    config=${CONFIGS[$(((k + round - 1) % N))]}
     echo "round $round: $config"
     sudo rm -rf "$WORK/journal" "$WORK/disk.img" "$NATIVE"
     sync && echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
@@ -152,21 +154,24 @@ python3 - "$WORK/results.tsv" "$DURATION" <<'EOF'
 import csv, statistics, sys
 rows = list(csv.DictReader(open(sys.argv[1]), delimiter="\t"))
 duration = float(sys.argv[2])
+configs = [c for c in ("native", "plain", "journal") if any(r["config"] == c for r in rows)]
 med = lambda config, k: statistics.median(float(r[k]) for r in rows if r["config"] == config)
 span = lambda config, k: [float(r[k]) for r in rows if r["config"] == config]
-print("\nmedian over the rounds (min-max)")
+print("\nmedian over the rounds (min-max): " + ", ".join(configs))
 for k, label in [("commit_iops", "commits/s (4 KiB + fdatasync)"), ("commit_sync_p50", "fdatasync p50 µs"),
                  ("commit_sync_p99", "fdatasync p99 µs"), ("commit_write_p50", "commit write p50 µs"),
                  ("randwrite_iops", "random 4 KiB writes/s"), ("seqwrite_mibs", "sequential MiB/s"),
                  ("tps", "pgbench tps"), ("lat_p50_ms", "pgbench p50 ms"), ("lat_p99_ms", "pgbench p99 ms")]:
-    cells = [f"{med(c, k):,.1f} ({min(span(c, k)):,.1f}-{max(span(c, k)):,.1f})" for c in ("native", "plain", "journal")]
+    cells = [f"{med(c, k):,.1f} ({min(span(c, k)):,.1f}-{max(span(c, k)):,.1f})" for c in configs]
     print(f"{label:32} " + "  ".join(f"{x:28}" for x in cells))
 j = [r for r in rows if r["config"] == "journal"]
+if not j:
+    sys.exit()
 per_tx = statistics.median(float(r["journal_bytes"]) / float(r["transactions"]) for r in j)
 rate = statistics.median(float(r["journal_bytes"]) / duration for r in j)
 ratio = statistics.median(float(r["journal_bytes"]) / float(r["device_bytes"]) for r in j)
-cores = {c: statistics.median(float(r["agent_cpu_s"]) / duration for r in rows if r["config"] == c) for c in ("plain", "journal")}
+cores = {c: statistics.median(float(r["agent_cpu_s"]) / duration for r in rows if r["config"] == c) for c in ("plain", "journal") if c in configs}
 print(f"\njournal: {per_tx / 1024:.1f} KiB per transaction, {rate / 2**20:.1f} MiB/s = {rate * 3600 / 2**30:.1f} GiB/h "
       f"at {med('journal', 'tps'):.0f} tps; {ratio:.3f} journal bytes per byte written to the disk")
-print(f"agent CPU: {cores['plain']:.2f} core without the journal, {cores['journal']:.2f} with it")
+print("agent CPU: " + ", ".join(f"{v:.2f} core ({c})" for c, v in cores.items()))
 EOF

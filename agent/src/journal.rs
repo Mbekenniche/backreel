@@ -53,19 +53,25 @@ pub fn now_ns() -> u64 {
         .unwrap_or(0)
 }
 
-fn encode(h: &Header, data: &[u8]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(HEADER_LEN + data.len());
-    b.extend_from_slice(&MAGIC.to_le_bytes());
-    b.push(h.kind as u8);
-    b.extend_from_slice(&[0; 3]);
-    b.extend_from_slice(&h.seq.to_le_bytes());
-    b.extend_from_slice(&h.time_ns.to_le_bytes());
-    b.extend_from_slice(&h.offset.to_le_bytes());
-    b.extend_from_slice(&h.len.to_le_bytes());
+/// The header of a record, its CRC computed over the data that follows it. Written
+/// with the data right after it, it makes the record.
+pub fn head(h: &Header, data: &[u8]) -> [u8; HEADER_LEN] {
+    let mut b = [0u8; HEADER_LEN];
+    b[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+    b[4] = h.kind as u8;
+    b[8..16].copy_from_slice(&h.seq.to_le_bytes());
+    b[16..24].copy_from_slice(&h.time_ns.to_le_bytes());
+    b[24..32].copy_from_slice(&h.offset.to_le_bytes());
+    b[32..36].copy_from_slice(&h.len.to_le_bytes());
     let mut crc = crc32fast::Hasher::new();
-    crc.update(&b);
+    crc.update(&b[..36]);
     crc.update(data);
-    b.extend_from_slice(&crc.finalize().to_le_bytes());
+    b[36..40].copy_from_slice(&crc.finalize().to_le_bytes());
+    b
+}
+
+fn encode(h: &Header, data: &[u8]) -> Vec<u8> {
+    let mut b = head(h, data).to_vec();
     b.extend_from_slice(data);
     b
 }
@@ -151,6 +157,15 @@ impl Writer {
         let seq = self.next_seq;
         self.next_seq += 1;
         seq
+    }
+
+    /// Reserves the room of a record of `data_len` bytes at the end, and returns where it
+    /// starts. The caller writes the record there, its `head` then its data; until then
+    /// the journal reads as ending before it.
+    pub fn reserve(&mut self, data_len: usize) -> u64 {
+        let at = self.end;
+        self.end += (HEADER_LEN + data_len) as u64;
+        at
     }
 
     /// Appends a record and returns its size in the journal.
@@ -461,6 +476,34 @@ mod tests {
         // A start at the very end: nothing to read, the numbering goes on from it.
         let w = Writer::open_from(&path, &[(len, 11)]).unwrap();
         assert_eq!((w.next_seq(), w.scanned()), (11, 0));
+    }
+
+    #[test]
+    fn a_record_written_late_holds_back_the_ones_after_it() {
+        // Two records reserved in turn, the second written first, as io_uring may.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.bin");
+        let mut w = Writer::open(&path).unwrap();
+        let (a, da) = write(w.take_seq(), 0, &[1; 512]);
+        let at_a = w.reserve(da.len());
+        let (b, db) = write(w.take_seq(), 512, &[2; 512]);
+        let at_b = w.reserve(db.len());
+        let file = w.file().try_clone().unwrap();
+        file.write_all_at(&head(&b, &db), at_b).unwrap();
+        file.write_all_at(&db, at_b + HEADER_LEN as u64).unwrap();
+        let seqs = |path: &Path| {
+            let mut r = Reader::new(File::open(path).unwrap());
+            std::iter::from_fn(|| r.next_record().unwrap().map(|rec| rec.header.seq))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            seqs(&path),
+            Vec::<u64>::new(),
+            "the first record is not there yet"
+        );
+        file.write_all_at(&head(&a, &da), at_a).unwrap();
+        file.write_all_at(&da, at_a + HEADER_LEN as u64).unwrap();
+        assert_eq!(seqs(&path), vec![1, 2]);
     }
 
     #[test]
