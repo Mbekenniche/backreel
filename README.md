@@ -20,7 +20,7 @@ Two rules hold the project together:
 **Phase 0 — foundations**
 
 - [x] Repository, license, guardrails against secrets, CI
-- [ ] A ublk prototype: PostgreSQL running on a journaled virtual disk
+- [x] A ublk prototype: PostgreSQL on a userspace block device, recovered after its daemon was killed
 
 Next: the object recorder, then the block journal.
 
