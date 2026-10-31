@@ -57,7 +57,8 @@ Object Lock and a default retention, so that deleting the cluster, or the histor
 - [x] A replay tool that rebuilds the disk at an instant, from snapshots taken under load and the journal
 - [x] A witness test: PostgreSQL under load, rebuilt at random instants, with no row after the instant
       and no corruption
-- [ ] The agent killed with `-9` under load
+- [x] The agent killed with `-9` under load: a new agent takes the disk over in under a second, and no
+      acknowledged write is lost
 - [ ] Hundreds of restores at random instants
 - [ ] Measures: latency, throughput, journal size per hour
 

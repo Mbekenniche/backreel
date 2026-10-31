@@ -5,6 +5,10 @@
 //! disk declares a volatile write cache and FUA, so the kernel sends FLUSH: the agent
 //! then makes the disk and the journal durable, appends a FLUSH marker, makes it durable
 //! too, and only then acknowledges. A FUA write is acknowledged the same way.
+//!
+//! The disk outlives the agent: when the agent dies, the kernel holds the I/O of the
+//! disk, and an agent started with --recover takes the disk over and gets the requests
+//! the dead one left unfinished again. A clean stop ends the journal with a STOP marker.
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -20,12 +24,14 @@ fn main() -> anyhow::Result<()> {
 #[cfg(target_os = "linux")]
 mod agent {
     use std::collections::BTreeSet;
+    use std::ffi::CString;
     use std::fs::OpenOptions;
+    use std::io;
     use std::os::unix::io::AsRawFd;
     use std::path::PathBuf;
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result};
     use backreel_agent::journal::{now_ns, Header, Kind, Writer};
@@ -49,6 +55,9 @@ mod agent {
         /// ublk device id; -1 picks a free one.
         #[arg(long, default_value_t = -1)]
         id: i32,
+        /// Take over the disk --id from an agent that died, without the disk going away.
+        #[arg(long)]
+        recover: bool,
         /// Interval between two snapshots taken while the disk runs; 0 takes none.
         #[arg(long, default_value = "1h", value_parser = humantime::parse_duration)]
         snapshot_every: Duration,
@@ -78,9 +87,98 @@ mod agent {
         }
     }
 
+    /// Moves the agent to a mount namespace of its own, where no filesystem on a ublk disk
+    /// is mounted. The agent serves the I/O of its disk, so a mount of it held by the agent
+    /// could only be released by I/O that the agent, exiting, no longer serves (libublk's
+    /// mount namespace caveat). An agent that takes over a disk in use would otherwise
+    /// carry its mount along. Must run before any thread starts: threads keep the
+    /// namespace they were started in.
+    fn own_mount_namespace() -> Result<()> {
+        let check = |r: libc::c_int, what: &str| -> Result<()> {
+            anyhow::ensure!(r == 0, "{what}: {}", io::Error::last_os_error());
+            Ok(())
+        };
+        let root = CString::new("/")?;
+        // SAFETY: plain system calls, with valid C strings or null pointers.
+        unsafe {
+            check(
+                libc::unshare(libc::CLONE_NEWNS),
+                "unshare the mount namespace",
+            )?;
+            // Private first, or the unmounts below would reach the other namespaces.
+            let flags = libc::MS_REC | libc::MS_PRIVATE;
+            check(
+                libc::mount(
+                    std::ptr::null(),
+                    root.as_ptr(),
+                    std::ptr::null(),
+                    flags,
+                    std::ptr::null(),
+                ),
+                "make the mounts private",
+            )?;
+        }
+        let info = std::fs::read_to_string("/proc/self/mountinfo")?;
+        // Deepest first: the mount points come after the mounts they sit on.
+        for line in info.lines().rev() {
+            let Some((left, right)) = line.split_once(" - ") else {
+                continue;
+            };
+            let on_ublk = right
+                .split_whitespace()
+                .nth(1)
+                .is_some_and(|src| src.starts_with("/dev/ublkb"));
+            let Some(target) = left.split_whitespace().nth(4) else {
+                continue;
+            };
+            if on_ublk {
+                let target = CString::new(unescape(target))?;
+                // SAFETY: a valid C string.
+                if unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) } != 0 {
+                    log::warn!("unmount {target:?}: {}", io::Error::last_os_error());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Decodes the octal escapes of /proc/self/mountinfo, such as \040 for a space.
+    fn unescape(s: &str) -> Vec<u8> {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            let octal = b
+                .get(i + 1..i + 4)
+                .filter(|d| b[i] == b'\\' && d.iter().all(|c| (b'0'..=b'7').contains(c)));
+            match octal {
+                Some(d) => {
+                    out.push(d.iter().fold(0u8, |n, c| n * 8 + (c - b'0')));
+                    i += 4;
+                }
+                None => {
+                    out.push(b[i]);
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
     pub fn main() -> Result<()> {
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
         let args = Args::parse();
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+        own_mount_namespace()?;
+        if args.recover {
+            anyhow::ensure!(
+                args.id >= 0,
+                "--recover takes the --id of the disk to take over"
+            );
+            // Waits, up to 30 s, until the kernel has let go of the agent that died: only
+            // then is nothing left writing to the journal.
+            UblkCtrl::new_simple(args.id)?.start_user_recover()?;
+            log::info!("taking over disk {}", args.id);
+        }
         std::fs::create_dir_all(&args.journal_dir)?;
         let backing = OpenOptions::new()
             .read(true)
@@ -92,17 +190,30 @@ mod agent {
         let journal = if args.no_journal {
             None
         } else {
-            Some(
-                Writer::open(&replay::journal_path(&args.journal_dir))
-                    .context("open the journal")?,
-            )
+            let started = Instant::now();
+            let j = Writer::open(&replay::journal_path(&args.journal_dir))
+                .context("open the journal")?;
+            log::info!(
+                "journal opened at #{} in {} ms",
+                j.next_seq(),
+                started.elapsed().as_millis()
+            );
+            Some(j)
         };
-        // The first snapshot is exact: the disk is not served yet.
+        // The disk is not served yet, so a snapshot now is exact. One is needed when there
+        // is none, and after an agent that stopped without a STOP marker and whose disk was
+        // not taken over: the disk file may then lack writes that the journal holds.
         if let Some(j) = &journal {
-            if snapshot::list(&args.journal_dir)?.is_empty() {
+            let unclean = !args.recover && j.last_kind().is_some_and(|k| k != Kind::Stop);
+            if unclean || snapshot::list(&args.journal_dir)?.is_empty() {
                 let seq = j.next_seq();
                 let s = snapshot::take(&args.backing, &args.journal_dir, seq, now_ns, || seq)?;
-                log::info!("first snapshot {}", s.path.display());
+                let why = if unclean {
+                    ", the last stop was not clean"
+                } else {
+                    ""
+                };
+                log::info!("exact snapshot {}{why}", s.path.display());
             }
         }
         let journal_fd = journal.as_ref().map(|j| j.file().as_raw_fd());
@@ -118,9 +229,15 @@ mod agent {
                 args.journal_dir.clone(),
                 args.snapshot_every,
             );
-            let mut last = snapshot::list(&dir)?.last().map(|s| s.upto);
+            let last_snap = snapshot::list(&dir)?.pop();
+            let mut last = last_snap.as_ref().map(|s| s.upto);
+            // The next snapshot is due `every` after the last one, even one taken by an
+            // agent before this one.
+            let every_ns = every.as_nanos() as u64;
+            let mut due = last_snap.map_or(now_ns(), |s| s.finished_ns) + every_ns;
             std::thread::spawn(move || loop {
-                std::thread::sleep(every);
+                std::thread::sleep(Duration::from_nanos(due.saturating_sub(now_ns())));
+                due = now_ns() + every_ns;
                 let (seq, next) = {
                     let s = shared.lock().unwrap();
                     (s.first_unsettled(), s.next_seq())
@@ -150,7 +267,17 @@ mod agent {
             .id(args.id)
             .nr_queues(1)
             .depth(args.depth)
-            .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+            // When the agent dies the kernel keeps the disk and holds its I/O, then gives
+            // the requests left unfinished to the agent that takes over.
+            .ctrl_flags(
+                (libublk::sys::UBLK_F_USER_RECOVERY | libublk::sys::UBLK_F_USER_RECOVERY_REISSUE)
+                    as u64,
+            )
+            .dev_flags(if args.recover {
+                UblkFlags::UBLK_DEV_F_RECOVER_DEV
+            } else {
+                UblkFlags::UBLK_DEV_F_ADD_DEV
+            })
             .build()?;
         // The handler runs on a thread of its own, and libublk keeps one control ring
         // per thread: it stops the disk through a handle of its own.
@@ -198,8 +325,26 @@ mod agent {
             move |qid, dev: &_| queue(qid, dev, q_shared.clone(), journaled),
             |c: &UblkCtrl| c.dump(),
         )?;
-        // Keep the backing file open until the disk is gone.
-        drop(backing);
+        // The disk is stopped and every request completed: the disk file holds every
+        // write of the journal, and a STOP marker says so once both are durable.
+        backing.sync_data()?;
+        if let Some(j) = shared.lock().unwrap().journal.as_mut() {
+            let seq = j.take_seq();
+            let h = Header {
+                kind: Kind::Stop,
+                seq,
+                time_ns: now_ns(),
+                offset: 0,
+                len: 0,
+            };
+            j.append(&h, &[])?;
+            j.sync()?;
+        }
+        // A disk taken over is not removed with its control, as one added is.
+        if args.recover {
+            ctrl.del_dev()?;
+        }
+        log::info!("stopped cleanly");
         Ok(())
     }
 

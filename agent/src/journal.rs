@@ -22,6 +22,8 @@ pub enum Kind {
     /// A point where the disk and the journal were durable: every record before it
     /// is part of the consistent state.
     Flush = 2,
+    /// The agent stopped cleanly: the disk file holds every write before it, durably.
+    Stop = 3,
 }
 
 /// The header of one record.
@@ -74,6 +76,7 @@ pub struct Writer {
     file: File,
     end: u64,
     next_seq: u64,
+    last_kind: Option<Kind>,
 }
 
 impl Writer {
@@ -86,13 +89,19 @@ impl Writer {
             .create(true)
             .truncate(false)
             .open(path)?;
-        let (end, last_seq) = scan(&file)?;
+        let (end, last_seq, last_kind) = scan(&file)?;
         file.set_len(end)?;
         Ok(Writer {
             file,
             end,
             next_seq: last_seq + 1,
+            last_kind,
         })
+    }
+
+    /// The kind of the last valid record found on opening; None for an empty journal.
+    pub fn last_kind(&self) -> Option<Kind> {
+        self.last_kind
     }
 
     /// The sequence number the next record will take.
@@ -125,15 +134,15 @@ impl Writer {
     }
 }
 
-/// Finds the end of the valid records and the last sequence number.
-fn scan(file: &File) -> io::Result<(u64, u64)> {
+/// Finds the end of the valid records, the last sequence number and the last kind.
+fn scan(file: &File) -> io::Result<(u64, u64, Option<Kind>)> {
     let mut r = Reader::new(file.try_clone()?);
-    let mut last = (0, 0);
+    let (mut seq, mut kind) = (0, None);
     while let Some(rec) = r.next_record()? {
-        last.1 = rec.header.seq;
+        seq = rec.header.seq;
+        kind = Some(rec.header.kind);
     }
-    last.0 = r.offset;
-    Ok(last)
+    Ok((r.offset, seq, kind))
 }
 
 /// Reads a journal record by record, up to the first one that is incomplete or does
@@ -173,6 +182,7 @@ impl<R: Read> Reader<R> {
         let kind = match h[4] {
             1 => Kind::Write,
             2 => Kind::Flush,
+            3 => Kind::Stop,
             _ => {
                 self.damaged = true;
                 return Ok(None);
@@ -281,7 +291,22 @@ mod tests {
             ]
         );
         assert!(!r.damaged);
-        assert_eq!(Writer::open(&path).unwrap().next_seq(), 5);
+        let mut w = Writer::open(&path).unwrap();
+        assert_eq!(w.next_seq(), 5);
+        assert_eq!(w.last_kind(), Some(Kind::Flush));
+
+        // A clean stop is what the journal ends with on the next opening.
+        let seq = w.take_seq();
+        let stop = Header {
+            kind: Kind::Stop,
+            seq,
+            time_ns: 10,
+            offset: 0,
+            len: 0,
+        };
+        w.append(&stop, &[]).unwrap();
+        drop(w);
+        assert_eq!(Writer::open(&path).unwrap().last_kind(), Some(Kind::Stop));
     }
 
     #[test]
