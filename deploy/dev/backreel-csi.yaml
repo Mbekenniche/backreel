@@ -41,6 +41,37 @@ metadata:
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: external-snapshotter-runner}
 subjects: [{kind: ServiceAccount, name: backreel-csi, namespace: kube-system}]
 ---
+# The controller finds the node plugin that serves a volume, to note its keyframes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: backreel-csi-plugins
+  namespace: kube-system
+rules:
+  - {apiGroups: [""], resources: [pods], verbs: [list]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: backreel-csi-plugins
+  namespace: kube-system
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: backreel-csi-plugins}
+subjects: [{kind: ServiceAccount, name: backreel-csi, namespace: kube-system}]
+---
+# Only the controller reaches the control endpoint of the node plugins: what it notes
+# there tells a restore where to start.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: backreel-csi-node
+  namespace: kube-system
+spec:
+  podSelector: {matchLabels: {app: backreel-csi-node}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{podSelector: {matchLabels: {app: backreel-csi-controller}}}]
+      ports: [{port: 9811, protocol: TCP}]
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -60,6 +91,7 @@ spec:
           image: backreel-csi:dev
           imagePullPolicy: Never
           args: [--endpoint=unix:///csi/csi.sock, --wrapped-endpoint=unix:///wrapped/csi.sock]
+          env: [{name: POD_NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}]
           volumeMounts:
             - {name: socket-dir, mountPath: /csi}
             - {name: wrapped-socket-dir, mountPath: /wrapped}
@@ -110,6 +142,8 @@ spec:
           # backreel-s3, made by hand: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
           env: [{name: AWS_ENDPOINT_URL_S3, value: "http://192.168.5.2:7070"}]
           envFrom: [{secretRef: {name: backreel-s3}}]
+          # Where the controller notes the keyframes of the volumes this node serves.
+          ports: [{name: control, containerPort: 9811}]
           securityContext: {privileged: true}
           volumeMounts:
             - {name: socket-dir, mountPath: /csi}

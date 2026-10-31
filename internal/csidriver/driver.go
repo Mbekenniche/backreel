@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path"
 	"path/filepath"
@@ -21,6 +22,8 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/mount-utils"
 	"k8s.io/utils/exec"
 
@@ -49,6 +52,13 @@ type Config struct {
 	To string
 	// S3Endpoint is the endpoint of the bucket; empty, it comes from the environment.
 	S3Endpoint string
+	// ControlListen is the address the node answers the controller on, about keyframes.
+	ControlListen string
+	// The controller finds the node plugins in PluginNamespace by PluginSelector, and
+	// reaches them on ControlPort.
+	PluginNamespace string
+	PluginSelector  string
+	ControlPort     string
 }
 
 // Driver serves the identity, controller and node services of backreel.
@@ -64,6 +74,8 @@ type Driver struct {
 	node       csi.NodeClient
 	mounter    *mount.SafeFormatAndMount
 	bucket     *remote.Bucket
+	// kube reaches the cluster, for the controller to find the node of a volume.
+	kube *kubernetes.Clientset
 
 	mu     sync.Mutex
 	locks  map[string]*sync.Mutex
@@ -78,6 +90,16 @@ func New(cfg Config) (*Driver, error) {
 		return nil, fmt.Errorf("wrapped driver %s: %w", cfg.Wrapped, err)
 	}
 	d := newDriver(cfg, conn)
+	if !cfg.Node {
+		rc, err := rest.InClusterConfig()
+		if err == nil {
+			d.kube, err = kubernetes.NewForConfig(rc)
+		}
+		if err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("the cluster, to find the node of a volume: %w", err)
+		}
+	}
 	if cfg.Node && cfg.To != "" {
 		if d.bucket, err = remote.Open(cfg.To, cfg.S3Endpoint); err != nil {
 			conn.Close()
@@ -138,6 +160,18 @@ func (d *Driver) Serve(ctx context.Context, endpoint string) error {
 			slog.Info("shipping the journals", "to", d.cfg.To, "protection", lock)
 		}
 		go newShipper(d.bucket, filepath.Join(d.cfg.StateDir, "volumes")).run(ctx, 5*time.Second)
+	}
+	if d.cfg.Node && d.cfg.ControlListen != "" {
+		hs := &http.Server{Addr: d.cfg.ControlListen, Handler: d.controlHandler(), ReadHeaderTimeout: 10 * time.Second}
+		go func() {
+			if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				slog.Error("control endpoint", "listen", d.cfg.ControlListen, "err", err)
+			}
+		}()
+		go func() {
+			<-ctx.Done()
+			hs.Close()
+		}()
 	}
 	slog.Info("serving", "driver", d.cfg.Name, "endpoint", endpoint, "wrapped", d.cfg.Wrapped, "node", d.cfg.Node)
 	err = s.Serve(l)

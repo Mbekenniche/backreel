@@ -139,11 +139,6 @@ func (d *Driver) GetCapacity(ctx context.Context, req *csi.GetCapacityRequest) (
 	return d.controller.GetCapacity(ctx, req)
 }
 
-// CreateSnapshot has the wrapped driver snapshot its block device.
-func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
-	return d.controller.CreateSnapshot(ctx, req)
-}
-
 func (d *Driver) DeleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequest) (*csi.DeleteSnapshotResponse, error) {
 	return d.controller.DeleteSnapshot(ctx, req)
 }

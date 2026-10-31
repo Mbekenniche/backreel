@@ -29,8 +29,9 @@ mod agent {
     use std::collections::BTreeSet;
     use std::ffi::CString;
     use std::fs::{File, OpenOptions};
-    use std::io::{self, Seek, SeekFrom};
+    use std::io::{self, Seek, SeekFrom, Write};
     use std::os::unix::io::AsRawFd;
+    use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
@@ -80,6 +81,11 @@ mod agent {
         /// File written with the id of the ublk device once the disk is served.
         #[arg(long)]
         ready_file: Option<PathBuf>,
+        /// Unix socket that tells, to each connection, how far the disk is durable:
+        /// {"durable":D,"next":N}, every write before D on the backing device, and N the
+        /// sequence number the next record takes.
+        #[arg(long)]
+        control_socket: Option<PathBuf>,
     }
 
     /// What the queue thread, the segment thread and the snapshot thread share.
@@ -92,6 +98,8 @@ mod agent {
         unwritten: BTreeSet<u64>,
         /// The segments that take no more records, until they are closed.
         full: Vec<Full>,
+        /// Every write before it is durable on the backing device; 0 while unknown.
+        durable: u64,
     }
 
     impl Shared {
@@ -246,12 +254,36 @@ mod agent {
                 log::info!("exact snapshot {}{why}", s.path.display());
             }
         }
+        // After a clean stop the disk was synced, and so it is when nothing was written. After
+        // an agent that died, nothing tells until the first FLUSH.
+        let durable = journal.as_ref().map_or(0, |j| match j.last_kind() {
+            None | Some(Kind::Stop) => j.next_seq(),
+            _ => 0,
+        });
         let shared = Arc::new(Mutex::new(Shared {
             journal,
             in_flight: BTreeSet::new(),
             unwritten: BTreeSet::new(),
             full: Vec::new(),
+            durable,
         }));
+
+        if let Some(path) = &args.control_socket {
+            // The socket of an agent that died is still there.
+            let _ = std::fs::remove_file(path);
+            let listener =
+                UnixListener::bind(path).with_context(|| format!("bind {}", path.display()))?;
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                for mut conn in listener.incoming().flatten() {
+                    let (durable, next) = {
+                        let s = shared.lock().unwrap();
+                        (s.durable, s.next_seq())
+                    };
+                    let _ = writeln!(conn, r#"{{"durable":{durable},"next":{next}}}"#);
+                }
+            });
+        }
 
         if !args.no_journal {
             // The open segment is taken out of use once old enough, and a full segment is
@@ -644,21 +676,25 @@ mod agent {
             return r;
         }
         // The disk, the marker's segment, and the full segments not closed yet, which may
-        // hold records before it: all synced at once.
-        let full: Vec<_> = ctx
-            .shared
-            .lock()
-            .unwrap()
-            .full
-            .iter()
-            .map(|f| f.file.clone())
-            .collect();
+        // hold records before it: all synced at once. Every write settled before the sync
+        // of the disk starts is on the disk once it ends.
+        let (full, settled): (Vec<_>, u64) = {
+            let s = ctx.shared.lock().unwrap();
+            (
+                s.full.iter().map(|f| f.file.clone()).collect(),
+                s.first_unsettled(),
+            )
+        };
         let segment = std::slice::from_ref(&place.file);
         let ((disk, open), full) = smol::future::zip(
             smol::future::zip(submit(datasync(1)), datasync_files(segment)),
             datasync_files(&full),
         )
         .await;
+        if disk >= 0 {
+            let mut s = ctx.shared.lock().unwrap();
+            s.durable = s.durable.max(settled);
+        }
         [disk, open, full].into_iter().find(|&r| r < 0).unwrap_or(0)
     }
 }

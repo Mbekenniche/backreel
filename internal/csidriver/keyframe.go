@@ -1,0 +1,285 @@
+package csidriver
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// A keyframe is a snapshot of the wrapped driver that the replay of a volume starts from.
+// It holds every write of the journal before Lo, and none from Upto on, so it serves
+// every consistent point (FLUSH) from Upto on: replay the writes from Lo to that point.
+//
+// Lo comes from the agent before the snapshot is cut: every write before it is then
+// durable on the backing device. Upto is the next sequence number once the snapshot is
+// cut. The controller asks the node that serves the volume for both, around the call
+// that cuts the snapshot.
+type keyframe struct {
+	Volume string `json:"volume"`
+	// Name is the one the CO gave the snapshot, the same across the retries of a call.
+	Name     string    `json:"name"`
+	Snapshot string    `json:"snapshot"`
+	Lo       uint64    `json:"lo"`
+	Upto     uint64    `json:"upto"`
+	Created  time.Time `json:"created"`
+}
+
+// position is how far the disk of a volume is durable, as its agent tells it.
+type position struct {
+	Durable uint64 `json:"durable"`
+	Next    uint64 `json:"next"`
+}
+
+func (p paths) control() string   { return filepath.Join(p.state, "control.sock") }
+func (p paths) keyframes() string { return filepath.Join(p.state, "keyframes") }
+
+// position asks the agent of a volume how far its disk is durable.
+func (d *Driver) position(volume string) (position, error) {
+	p, err := d.paths(volume)
+	if err != nil {
+		return position{}, err
+	}
+	conn, err := net.DialTimeout("unix", p.control(), 5*time.Second)
+	if err != nil {
+		return position{}, fmt.Errorf("the agent of %s: %w", volume, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	var pos position
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	if err == nil {
+		err = json.Unmarshal(line, &pos)
+	}
+	return pos, err
+}
+
+// controlHandler answers the controller, on the node.
+func (d *Driver) controlHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /volumes/{volume}/keyframes/{name}/begin", d.beginKeyframe)
+	mux.HandleFunc("POST /volumes/{volume}/keyframes/{name}/end", d.endKeyframe)
+	return mux
+}
+
+// keyframePaths returns where the node keeps the keyframe name of a volume: begun, then
+// done.
+func (d *Driver) keyframePaths(volume, name string) (begun, done string, err error) {
+	p, err := d.paths(volume)
+	if err != nil {
+		return "", "", err
+	}
+	n := url.PathEscape(name)
+	if name == "" || n == "." || n == ".." {
+		return "", "", fmt.Errorf("keyframe name %q", name)
+	}
+	return filepath.Join(p.keyframes(), n+".begun"), filepath.Join(p.keyframes(), n+".json"), nil
+}
+
+// beginKeyframe notes Lo before the snapshot is cut. Only the first call of a name does:
+// when the CO calls again, the snapshot may have been cut already, before a Lo taken now.
+func (d *Driver) beginKeyframe(w http.ResponseWriter, r *http.Request) {
+	volume, name := r.PathValue("volume"), r.PathValue("name")
+	begun, done, err := d.keyframePaths(volume, name)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	defer d.lock(volume)()
+	var k keyframe
+	if readJSON(done, &k) == nil || readJSON(begun, &k) == nil {
+		writeJSON(w, k)
+		return
+	}
+	pos, err := d.position(volume)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	if pos.Durable == 0 {
+		http.Error(w, "nothing is known durable on the disk yet", http.StatusServiceUnavailable)
+		return
+	}
+	k = keyframe{Volume: volume, Name: name, Lo: pos.Durable}
+	if err := saveJSON(begun, k); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	slog.Info("keyframe begun", "volume", volume, "name", name, "lo", k.Lo)
+	writeJSON(w, k)
+}
+
+// endKeyframe notes Upto once the snapshot is cut, and keeps the keyframe, which the
+// shipper sends to the bucket.
+func (d *Driver) endKeyframe(w http.ResponseWriter, r *http.Request) {
+	volume, name := r.PathValue("volume"), r.PathValue("name")
+	begun, done, err := d.keyframePaths(volume, name)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	var cut keyframe
+	if err := json.NewDecoder(r.Body).Decode(&cut); err != nil || cut.Snapshot == "" {
+		http.Error(w, "the body names no snapshot", http.StatusBadRequest)
+		return
+	}
+	defer d.lock(volume)()
+	var k keyframe
+	if readJSON(done, &k) == nil {
+		writeJSON(w, k)
+		return
+	}
+	if err := readJSON(begun, &k); err != nil {
+		http.Error(w, "keyframe not begun: "+err.Error(), http.StatusConflict)
+		return
+	}
+	pos, err := d.position(volume)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	k.Snapshot, k.Created, k.Upto = cut.Snapshot, cut.Created, pos.Next
+	if err := saveJSON(done, k); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	_ = os.Remove(begun)
+	slog.Info("keyframe", "volume", volume, "name", name, "snapshot", k.Snapshot, "lo", k.Lo, "upto", k.Upto)
+	writeJSON(w, k)
+}
+
+// CreateSnapshot has the wrapped driver snapshot its block device. When the volume is
+// attached, the node that serves it notes the snapshot as a keyframe; a volume attached
+// nowhere is not written to, and its snapshot is not a keyframe.
+func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
+	volume, name := req.GetSourceVolumeId(), req.GetName()
+	node := ""
+	if d.kube != nil {
+		var err error
+		if node, err = d.pluginOf(ctx, volume); err != nil {
+			return nil, status.Errorf(codes.Unavailable, "find the node of %s: %v", volume, err)
+		}
+	}
+	if node == "" {
+		slog.Warn("snapshot of a volume attached nowhere: not a keyframe", "volume", volume, "name", name)
+		return d.controller.CreateSnapshot(ctx, req)
+	}
+	base := fmt.Sprintf("http://%s/volumes/%s/keyframes/%s/", node, url.PathEscape(volume), url.PathEscape(name))
+	if _, err := callNode(ctx, base+"begin", nil); err != nil {
+		return nil, status.Errorf(codes.Unavailable, "begin the keyframe of %s: %v", volume, err)
+	}
+	resp, err := d.controller.CreateSnapshot(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	s := resp.GetSnapshot()
+	cut := keyframe{Snapshot: s.GetSnapshotId(), Created: s.GetCreationTime().AsTime()}
+	if _, err := callNode(ctx, base+"end", cut); err != nil {
+		// The CO calls again, the wrapped driver answers with the same snapshot.
+		return nil, status.Errorf(codes.Unavailable, "end the keyframe of %s: %v", volume, err)
+	}
+	return resp, nil
+}
+
+// pluginOf returns the address of the control endpoint of the node plugin that serves
+// the volume, or "" when the volume is attached nowhere.
+func (d *Driver) pluginOf(ctx context.Context, volume string) (string, error) {
+	vas, err := d.kube.StorageV1().VolumeAttachments().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return "", err
+	}
+	node := ""
+	for _, va := range vas.Items {
+		pv := va.Spec.Source.PersistentVolumeName
+		if va.Spec.Attacher != d.cfg.Name || !va.Status.Attached || pv == nil {
+			continue
+		}
+		p, err := d.kube.CoreV1().PersistentVolumes().Get(ctx, *pv, metav1.GetOptions{})
+		if err != nil {
+			return "", err
+		}
+		if p.Spec.CSI != nil && p.Spec.CSI.VolumeHandle == volume {
+			node = va.Spec.NodeName
+			break
+		}
+	}
+	if node == "" {
+		return "", nil
+	}
+	pods, err := d.kube.CoreV1().Pods(d.cfg.PluginNamespace).List(ctx, metav1.ListOptions{
+		LabelSelector: d.cfg.PluginSelector,
+		FieldSelector: "spec.nodeName=" + node,
+	})
+	if err != nil {
+		return "", err
+	}
+	for _, p := range pods.Items {
+		if p.Status.PodIP != "" && p.DeletionTimestamp == nil {
+			return net.JoinHostPort(p.Status.PodIP, d.cfg.ControlPort), nil
+		}
+	}
+	return "", fmt.Errorf("no node plugin running on node %s", node)
+}
+
+var nodeClient = &http.Client{Timeout: 10 * time.Second}
+
+// callNode posts body to the node plugin, and reads the keyframe it answers with.
+func callNode(ctx context.Context, url string, body any) (keyframe, error) {
+	b, err := json.Marshal(body)
+	if err != nil {
+		return keyframe{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(b))
+	if err != nil {
+		return keyframe{}, err
+	}
+	resp, err := nodeClient.Do(req)
+	if err != nil {
+		return keyframe{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
+		return keyframe{}, fmt.Errorf("%s: %s", resp.Status, bytes.TrimSpace(msg))
+	}
+	var k keyframe
+	return k, json.NewDecoder(resp.Body).Decode(&k)
+}
+
+func readJSON(path string, v any) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, v)
+}
+
+func saveJSON(path string, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return writeFile(path, b)
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}

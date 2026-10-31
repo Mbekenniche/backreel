@@ -34,12 +34,14 @@ type agent struct {
 	err     error         // why, when not stopped
 }
 
-func newAgent(bin, volume, backing, journal, ready string, disk int) *agent {
+func newAgent(bin, volume string, p paths, disk int) *agent {
+	backing, journal, ready := p.device(), p.journal(), p.ready()
 	a := &agent{
 		volume: volume,
 		bin:    bin,
 		// Snapshots are left to the wrapped driver.
-		args:   []string{"--backing", backing, "--journal-dir", journal, "--snapshot-every", "0", "--ready-file", ready},
+		args: []string{"--backing", backing, "--journal-dir", journal, "--snapshot-every", "0",
+			"--ready-file", ready, "--control-socket", p.control()},
 		ready:  ready,
 		disk:   disk,
 		served: make(chan struct{}),
@@ -51,16 +53,16 @@ func newAgent(bin, volume, backing, journal, ready string, disk int) *agent {
 	return a
 }
 
-// startAgent starts an agent that serves a new disk over the backing device.
-func startAgent(bin, volume, backing, journal, ready string) *agent {
-	a := newAgent(bin, volume, backing, journal, ready, -1)
+// startAgent starts an agent that serves a new disk over the block device of the volume.
+func startAgent(bin, volume string, p paths) *agent {
+	a := newAgent(bin, volume, p, -1)
 	go a.run(false)
 	return a
 }
 
 // takeOverAgent starts an agent that takes over the disk of one that died.
-func takeOverAgent(bin, volume, backing, journal, ready string, disk int) *agent {
-	a := newAgent(bin, volume, backing, journal, ready, disk)
+func takeOverAgent(bin, volume string, p paths, disk int) *agent {
+	a := newAgent(bin, volume, p, disk)
 	go a.run(true)
 	return a
 }

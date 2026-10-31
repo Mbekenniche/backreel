@@ -29,6 +29,10 @@ func main() {
 		"where the wrapped driver publishes its block devices to this one; it must see it at the same path")
 	flag.StringVar(&cfg.To, "to", "", "ship the journals to s3://bucket/prefix (node)")
 	flag.StringVar(&cfg.S3Endpoint, "s3-endpoint", "", "S3 endpoint URL (default $AWS_ENDPOINT_URL_S3, $AWS_ENDPOINT_URL, or AWS)")
+	flag.StringVar(&cfg.ControlListen, "control-listen", ":9811", "address the node answers the controller on, about keyframes (node)")
+	flag.StringVar(&cfg.PluginNamespace, "plugin-namespace", os.Getenv("POD_NAMESPACE"), "namespace of the node plugins (controller; default $POD_NAMESPACE)")
+	flag.StringVar(&cfg.PluginSelector, "plugin-selector", "app=backreel-csi-node", "label selector of the node plugins (controller)")
+	flag.StringVar(&cfg.ControlPort, "control-port", "9811", "port the node plugins answer the controller on (controller)")
 	flag.Parse()
 	cfg.Version = version
 

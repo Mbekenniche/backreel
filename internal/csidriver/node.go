@@ -107,7 +107,7 @@ func (d *Driver) takeOver() error {
 			return err
 		}
 		slog.Info("taking over the disk of a staged volume", "volume", s.Volume, "disk", s.Disk)
-		d.agents[s.Volume] = takeOverAgent(d.cfg.Agent, s.Volume, p.device(), p.journal(), p.ready(), s.Disk)
+		d.agents[s.Volume] = takeOverAgent(d.cfg.Agent, s.Volume, p, s.Disk)
 	}
 	return nil
 }
@@ -176,7 +176,7 @@ func (d *Driver) serveDisk(ctx context.Context, req *csi.NodeStageVolumeRequest,
 		if err := os.MkdirAll(p.journal(), 0o700); err != nil {
 			return -1, status.Error(codes.Internal, err.Error())
 		}
-		a = startAgent(d.cfg.Agent, volume, p.device(), p.journal(), p.ready())
+		a = startAgent(d.cfg.Agent, volume, p)
 		d.mu.Lock()
 		d.agents[volume] = a
 		d.mu.Unlock()

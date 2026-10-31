@@ -114,5 +114,21 @@ func (s *shipper) volume(ctx context.Context, name string) error {
 	if shipped > 0 {
 		slog.Info("journal shipped", "volume", name, "segments", shipped, "MiB", bytes>>20, "last", filepath.Base(segs[len(segs)-1]))
 	}
+	// The keyframes are small: the node keeps them too.
+	keyframes, err := filepath.Glob(filepath.Join(s.volumes, name, "keyframes", "*.json"))
+	if err != nil {
+		return err
+	}
+	for _, p := range keyframes {
+		n := "keyframes/" + filepath.Base(p)
+		if held[n] {
+			continue
+		}
+		if err := b.Put(ctx, n, p); err != nil {
+			return err
+		}
+		held[n] = true
+		slog.Info("keyframe shipped", "volume", name, "keyframe", n)
+	}
 	return nil
 }
