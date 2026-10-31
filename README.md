@@ -71,7 +71,9 @@ Object Lock and a default retention, so that deleting the cluster, or the histor
       acknowledged row lost
 - [x] The segments sent to S3, with a `VolumeSnapshot` as keyframe. A disk rebuilt from a snapshot taken
       under load and the segments of the bucket is the same, byte for byte, as the disk itself
-- [ ] A volume restored as it was at any instant
+- [x] A volume restored as it was at any instant, from a claim made from a keyframe with the annotation
+      `backreel.dev/restore-at`. Twelve instants drawn at random under pgbench: every acknowledged row
+      there, none written after, every database sound
 - [ ] The demo on a real cloud cluster
 
 ## License

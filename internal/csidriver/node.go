@@ -173,6 +173,10 @@ func (d *Driver) serveDisk(ctx context.Context, req *csi.NodeStageVolumeRequest,
 		if err := d.wrappedStage(ctx, req, p, block); err != nil {
 			return -1, err
 		}
+		// A volume to restore is brought to its instant before anything writes to it.
+		if err := d.restore(ctx, volume, req.GetVolumeContext(), p); err != nil {
+			return -1, err
+		}
 		if err := os.MkdirAll(p.journal(), 0o700); err != nil {
 			return -1, status.Error(codes.Internal, err.Error())
 		}

@@ -39,8 +39,9 @@ type Config struct {
 	Wrapped string
 	// Node serves the node service, which runs the agents.
 	Node bool
-	// Agent is the backreel-agent binary.
-	Agent string
+	// Agent is the backreel-agent binary, Replay the backreel-replay one.
+	Agent  string
+	Replay string
 	// StateDir holds a directory per volume staged on the node: its journal, and what it
 	// takes to find its disk again after a restart.
 	StateDir string

@@ -24,6 +24,7 @@ func main() {
 	flag.StringVar(&cfg.Wrapped, "wrapped-endpoint", "unix:///wrapped/csi.sock", "socket of the wrapped CSI driver")
 	flag.BoolVar(&cfg.Node, "node", false, "serve the node service, which runs an agent per staged volume")
 	flag.StringVar(&cfg.Agent, "agent", "backreel-agent", "backreel-agent binary")
+	flag.StringVar(&cfg.Replay, "replay", "backreel-replay", "backreel-replay binary, that restores a volume (node)")
 	flag.StringVar(&cfg.StateDir, "state-dir", "/var/lib/backreel", "where the node keeps the journal of each volume")
 	flag.StringVar(&cfg.WrappedDir, "wrapped-dir", "/var/lib/kubelet/plugins/csi.backreel.dev/wrapped",
 		"where the wrapped driver publishes its block devices to this one; it must see it at the same path")

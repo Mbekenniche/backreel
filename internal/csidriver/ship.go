@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -114,7 +115,9 @@ func (s *shipper) volume(ctx context.Context, name string) error {
 	if shipped > 0 {
 		slog.Info("journal shipped", "volume", name, "segments", shipped, "MiB", bytes>>20, "last", filepath.Base(segs[len(segs)-1]))
 	}
-	// The keyframes are small: the node keeps them too.
+	// The keyframes are small: the node keeps them too. Each one is also found by its
+	// snapshot, under snapshots/, sent first: the keyframe under the volume tells both
+	// are there.
 	keyframes, err := filepath.Glob(filepath.Join(s.volumes, name, "keyframes", "*.json"))
 	if err != nil {
 		return err
@@ -123,6 +126,13 @@ func (s *shipper) volume(ctx context.Context, name string) error {
 		n := "keyframes/" + filepath.Base(p)
 		if held[n] {
 			continue
+		}
+		var k keyframe
+		if err := readJSON(p, &k); err != nil {
+			return err
+		}
+		if err := s.bucket.Within("snapshots").Put(ctx, url.PathEscape(k.Snapshot)+".json", p); err != nil {
+			return err
 		}
 		if err := b.Put(ctx, n, p); err != nil {
 			return err

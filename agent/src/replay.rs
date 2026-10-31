@@ -5,12 +5,12 @@
 //! A disk rebuilt this way can later be brought forward to a later instant with only the
 //! writes in between: a state file next to it says where it stands.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 
 use crate::journal::{JournalReader, Kind};
 use crate::snapshot::{self, Snapshot};
@@ -68,18 +68,21 @@ fn write_state(out: &Path, s: &State) -> io::Result<()> {
 }
 
 /// Finds the last FLUSH at or before at_ns, reading the journal from the record `from`.
-fn last_flush(dir: &Path, from: u64, at_ns: u64) -> Result<(Option<(u64, u64)>, bool)> {
+/// Also tells whether the journal read ended damaged, and whether it went past at_ns.
+fn last_flush(dir: &Path, from: u64, at_ns: u64) -> Result<(Option<(u64, u64)>, bool, bool)> {
     let mut r = JournalReader::new(dir, from)?;
     let mut found = None;
+    let mut past = false;
     while let Some(rec) = r.next_record()? {
         if rec.header.time_ns > at_ns {
+            past = true;
             break;
         }
         if rec.header.kind == Kind::Flush {
             found = Some((rec.header.seq, rec.header.time_ns));
         }
     }
-    Ok((found, r.damaged))
+    Ok((found, r.damaged, past))
 }
 
 /// The latest snapshot that serves the last FLUSH at or before at_ns, with that FLUSH
@@ -88,7 +91,7 @@ fn last_flush(dir: &Path, from: u64, at_ns: u64) -> Result<(Option<(u64, u64)>, 
 /// by the instant count, and the journal is read from each one on, the latest first.
 fn find(dir: &Path, snaps: &[Snapshot], at_ns: u64) -> Result<(Snapshot, u64, u64, bool)> {
     for snap in snaps.iter().rev().filter(|s| s.finished_ns <= at_ns) {
-        let (flush, damaged) = last_flush(dir, snap.seq, at_ns).context("read the journal")?;
+        let (flush, damaged, _) = last_flush(dir, snap.seq, at_ns).context("read the journal")?;
         if let Some((seq, ns)) = flush {
             if seq >= snap.upto {
                 return Ok((snap.clone(), seq, ns, damaged));
@@ -123,16 +126,60 @@ pub fn replay(dir: &Path, at_ns: u64, out: &Path, update: bool) -> Result<Report
         }
     };
     let disk = OpenOptions::new().write(true).open(out)?;
-
-    let mut report = Report {
+    let (writes, bytes) = apply(dir, from, flush_seq, &disk)?;
+    write_state(
+        out,
+        &State {
+            snapshot: snap.seq,
+            flush: flush_seq,
+        },
+    )?;
+    Ok(Report {
         flush_seq,
         flush_ns,
         snapshot_seq: snap.seq,
         updated,
-        writes: 0,
-        bytes: 0,
+        writes,
+        bytes,
         journal_damaged: damaged,
+    })
+}
+
+/// Brings to the last FLUSH at or before at_ns a disk that holds a keyframe: a snapshot
+/// taken apart from the journal, that holds every write before `lo` and none from `upto`
+/// on. The writes from `lo` to that FLUSH are written to the disk in place. The journal
+/// must reach past the instant: one that ends before it may lack the last FLUSH before
+/// it, and the disk would be older than asked.
+pub fn onto(dir: &Path, at_ns: u64, disk: &Path, lo: u64, upto: u64) -> Result<Report> {
+    let (flush, damaged, past) = last_flush(dir, lo, at_ns).context("read the journal")?;
+    ensure!(
+        past,
+        "the journal does not reach past that instant yet: the last FLUSH before it may be missing"
+    );
+    let Some((flush_seq, flush_ns)) = flush else {
+        bail!("no consistent point (FLUSH) between the keyframe and that instant");
     };
+    ensure!(
+        flush_seq >= upto,
+        "the last FLUSH before that instant, #{flush_seq}, comes before the keyframe is whole (#{upto})"
+    );
+    let f = OpenOptions::new().write(true).open(disk)?;
+    let (writes, bytes) = apply(dir, lo, flush_seq, &f)?;
+    Ok(Report {
+        flush_seq,
+        flush_ns,
+        snapshot_seq: lo,
+        updated: true,
+        writes,
+        bytes,
+        journal_damaged: damaged,
+    })
+}
+
+/// Writes to the disk the writes of the journal from the record `from` up to FLUSH
+/// flush_seq, in order, and makes them durable. Returns how many, and their bytes.
+fn apply(dir: &Path, from: u64, flush_seq: u64, disk: &File) -> Result<(u64, u64)> {
+    let (mut writes, mut bytes) = (0, 0);
     let mut r = JournalReader::new(dir, from).context("read the journal")?;
     let mut reached = false;
     while let Some(rec) = r.next_record()? {
@@ -143,22 +190,15 @@ pub fn replay(dir: &Path, at_ns: u64, out: &Path, update: bool) -> Result<Report
         }
         if h.kind == Kind::Write {
             disk.write_all_at(&rec.data, h.offset)?;
-            report.writes += 1;
-            report.bytes += rec.data.len() as u64;
+            writes += 1;
+            bytes += rec.data.len() as u64;
         }
     }
     disk.sync_data()?;
     if !reached {
         bail!("the journal ends before FLUSH #{flush_seq}");
     }
-    write_state(
-        out,
-        &State {
-            snapshot: snap.seq,
-            flush: flush_seq,
-        },
-    )?;
-    Ok(report)
+    Ok((writes, bytes))
 }
 
 #[cfg(test)]
@@ -377,6 +417,47 @@ mod tests {
         let r = replay(b.dir.path(), t + 5, &b.out(), true).unwrap();
         assert!(!r.updated);
         assert!(fs::read(b.out()).unwrap() == *truth);
+    }
+
+    #[test]
+    fn a_keyframe_is_brought_to_every_flush_it_serves() {
+        // A keyframe taken while the writes go on, as a snapshot of the storage would be:
+        // nothing of it is in the journal's directory.
+        let mut b = Bench::new();
+        let mut rng = Lcg(31);
+        random_writes(&mut b, &mut rng, 100);
+        let lo = b.journal.next_seq();
+        let before = b.disk.clone();
+        random_writes(&mut b, &mut rng, 50);
+        let upto = b.journal.next_seq();
+        let mut keyframe = b.disk.clone();
+        keyframe[DISK / 2..].copy_from_slice(&before[DISK / 2..]);
+        let served = b.truths.len();
+        random_writes(&mut b, &mut rng, 100);
+        // A record past the last FLUSH: the journal reaches past each instant.
+        b.write(0, 512, 1);
+
+        for (i, (t, truth)) in b.truths.iter().enumerate() {
+            fs::write(b.out(), &keyframe).unwrap();
+            let r = onto(b.dir.path(), t + 5, &b.out(), lo, upto);
+            if i < served {
+                assert!(
+                    r.is_err(),
+                    "the keyframe does not serve the flush of time {t}"
+                );
+            } else {
+                r.unwrap();
+                assert!(
+                    fs::read(b.out()).unwrap() == *truth,
+                    "disk differs at the flush of time {t}"
+                );
+            }
+        }
+        fs::write(b.out(), &keyframe).unwrap();
+        assert!(
+            onto(b.dir.path(), u64::MAX, &b.out(), lo, upto).is_err(),
+            "the journal does not reach past that instant"
+        );
     }
 
     #[test]

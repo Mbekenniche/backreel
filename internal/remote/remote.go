@@ -166,6 +166,11 @@ func (b *Bucket) Put(ctx context.Context, name, path string) error {
 	return err
 }
 
+// Get downloads the object name below the prefix to path, whole or not at all.
+func (b *Bucket) Get(ctx context.Context, name, path string) error {
+	return b.client.FGetObject(ctx, b.bucket, b.prefix+name, path, minio.GetObjectOptions{})
+}
+
 // Names lists the names of the objects below the prefix, deeper ones included, in order.
 func (b *Bucket) Names(ctx context.Context) ([]string, error) {
 	var names []string

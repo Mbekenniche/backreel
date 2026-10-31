@@ -13,8 +13,10 @@ trap 'rm -rf "$out"' EXIT
 GOOS=linux GOARCH=$ARCH CGO_ENABLED=0 go build -trimpath \
   -ldflags "-X main.version=$(git describe --always --dirty)" -o "$out/backreel-csi" ./cmd/backreel-csi
 rsync -a --delete --exclude target -e "ssh -F $HOME/.lima/$VM/ssh.config" agent/ "lima-$VM:agent-src/"
-limactl shell --workdir / "$VM" -- bash -lc 'cd ~/agent-src && cargo build --release --locked --bin backreel-agent'
-limactl copy "$VM:agent-src/target/release/backreel-agent" "$out/backreel-agent"
+limactl shell --workdir / "$VM" -- bash -lc 'cd ~/agent-src && cargo build --release --locked --bin backreel-agent --bin backreel-replay'
+for bin in backreel-agent backreel-replay; do
+  limactl copy "$VM:agent-src/target/release/$bin" "$out/$bin"
+done
 cp deploy/dev/Dockerfile "$out/"
 docker build -q --platform "linux/$ARCH" -t "$IMAGE" "$out"
 docker save --platform "linux/$ARCH" "$IMAGE" | limactl shell --workdir / "$VM" -- sudo k3s ctr images import -

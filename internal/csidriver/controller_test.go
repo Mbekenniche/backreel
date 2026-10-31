@@ -95,7 +95,7 @@ func TestCreateVolumeAsksForABlockDevice(t *testing.T) {
 		Name:               "pvc-1",
 		CapacityRange:      &csi.CapacityRange{RequiredBytes: 1 << 30},
 		VolumeCapabilities: []*csi.VolumeCapability{mountCapability(csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER)},
-		Parameters:         map[string]string{"k": "v"},
+		Parameters:         map[string]string{"k": "v", pvcNameKey: "data", pvcNamespaceKey: "shop"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -112,6 +112,9 @@ func TestCreateVolumeAsksForABlockDevice(t *testing.T) {
 	}
 	if w.created.GetName() != "pvc-1" || w.created.GetParameters()["k"] != "v" || w.created.GetCapacityRange().GetRequiredBytes() != 1<<30 {
 		t.Errorf("request not relayed whole: %v", w.created)
+	}
+	if len(w.created.GetParameters()) != 1 {
+		t.Errorf("parameters %v, want the metadata of the provisioner kept from the wrapped driver", w.created.GetParameters())
 	}
 }
 

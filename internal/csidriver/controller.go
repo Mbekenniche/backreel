@@ -2,6 +2,8 @@ package csidriver
 
 import (
 	"context"
+	"maps"
+	"strings"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
@@ -76,14 +78,34 @@ func (d *Driver) ControllerGetCapabilities(ctx context.Context, req *csi.Control
 }
 
 // CreateVolume has the wrapped driver create a block volume. Its journal is made on the
-// node, when the volume is first staged.
+// node, when the volume is first staged; so is its restore, when its claim asks for one.
 func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
 	caps, err := blockCapabilities(req.GetVolumeCapabilities())
 	if err != nil {
 		return nil, err
 	}
 	req.VolumeCapabilities = caps
-	return d.controller.CreateVolume(ctx, req)
+	params := req.GetParameters()
+	pvcNamespace, pvcName := params[pvcNamespaceKey], params[pvcNameKey]
+	// The metadata of the provisioner is for this driver, not the wrapped one.
+	for k := range params {
+		if strings.HasPrefix(k, "csi.storage.k8s.io/") {
+			delete(params, k)
+		}
+	}
+	restore, err := d.restoreContext(ctx, req, pvcNamespace, pvcName)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := d.controller.CreateVolume(ctx, req)
+	if err != nil || len(restore) == 0 {
+		return resp, err
+	}
+	if resp.Volume.VolumeContext == nil {
+		resp.Volume.VolumeContext = map[string]string{}
+	}
+	maps.Copy(resp.Volume.VolumeContext, restore)
+	return resp, nil
 }
 
 // DeleteVolume deletes the volume of the wrapped driver. Its journal stays on the node.
