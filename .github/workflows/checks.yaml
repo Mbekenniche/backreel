@@ -49,3 +49,24 @@ jobs:
         run: go vet ./...
       - name: Test
         run: go test -race ./...
+
+  # The Rust agent formatted, linted and tested, with the runner's stable Rust. libublk
+  # generates its bindings with bindgen, from the clang and kernel headers of the runner.
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: agent
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the stable toolchain
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - name: Check the formatting
+        run: cargo fmt --check
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked
