@@ -6,7 +6,7 @@
 //! offset u64, len u32, crc u32.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -104,6 +104,11 @@ impl Writer {
         self.last_kind
     }
 
+    /// Where the next record will start in the file.
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+
     /// The sequence number the next record will take.
     pub fn next_seq(&self) -> u64 {
         self.next_seq
@@ -163,7 +168,7 @@ impl<R: Read> Reader<R> {
         }
     }
 
-    /// Offset after the last valid record read.
+    /// Offset of the next record to read.
     pub fn offset(&self) -> u64 {
         self.offset
     }
@@ -221,6 +226,16 @@ impl<R: Read> Reader<R> {
         let at = self.offset;
         self.offset += (HEADER_LEN + data_len) as u64;
         Ok(Some(Record { header, data, at }))
+    }
+}
+
+impl Reader<File> {
+    /// Reads a journal from `offset`, where a record starts.
+    pub fn at(mut file: File, offset: u64) -> io::Result<Reader<File>> {
+        file.seek(SeekFrom::Start(offset))?;
+        let mut r = Reader::new(file);
+        r.offset = offset;
+        Ok(r)
     }
 }
 

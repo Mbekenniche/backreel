@@ -20,6 +20,11 @@ struct Args {
     /// File to write the disk to.
     #[arg(long)]
     out: PathBuf,
+    /// Bring forward the disk an earlier replay left in --out, with only the writes in
+    /// between, when the instant is later and the same snapshot serves it. Nothing may
+    /// have written to that disk since.
+    #[arg(long)]
+    update: bool,
 }
 
 fn main() -> Result<()> {
@@ -31,17 +36,22 @@ fn main() -> Result<()> {
             .with_context(|| format!("read {:?} as an RFC 3339 instant", args.at))?
     };
     let at_ns = at.duration_since(UNIX_EPOCH)?.as_nanos() as u64;
-    let r = replay::replay(&args.journal_dir, at_ns, &args.out)?;
+    let r = replay::replay(&args.journal_dir, at_ns, &args.out, args.update)?;
     let flush = UNIX_EPOCH + Duration::from_nanos(r.flush_ns);
     println!(
-        "Disk written to {} as it was at FLUSH #{} ({}), {:.3} s before the instant asked.",
+        "Disk written to {} as it was at FLUSH #{} ({}), {:.6} s before the instant asked.",
         args.out.display(),
         r.flush_seq,
         humantime::format_rfc3339_millis(flush),
         (at_ns - r.flush_ns) as f64 / 1e9
     );
+    let from = if r.updated {
+        "The disk already there"
+    } else {
+        "A copy of the snapshot"
+    };
     println!(
-        "Snapshot #{}, then {} writes ({} bytes) replayed.",
+        "{from} (from snapshot #{}), then {} writes ({} bytes) replayed.",
         r.snapshot_seq, r.writes, r.bytes
     );
     if r.journal_damaged {

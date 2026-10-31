@@ -13,13 +13,13 @@ crc32fast = "1"
 humantime = "2"
 log = "0.4"
 env_logger = "0.11"
+libc = "0.2"
 
 # The agent serves a ublk disk: Linux only. The journal and the replay build anywhere.
 [target.'cfg(target_os = "linux")'.dependencies]
 libublk = "=0.4.8"
 io-uring = "0.7"
 smol = "2"
-libc = "0.2"
 ctrlc = { version = "3", features = ["termination"] }
 
 [dev-dependencies]

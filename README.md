@@ -59,7 +59,7 @@ Object Lock and a default retention, so that deleting the cluster, or the histor
       and no corruption
 - [x] The agent killed with `-9` under load: a new agent takes the disk over in under a second, and no
       acknowledged write is lost
-- [ ] Hundreds of restores at random instants
+- [x] Hundreds of restores at random instants: 510 across 5 kills, and not one acknowledged write lost
 - [ ] Measures: latency, throughput, journal size per hour
 
 ## License

@@ -23,7 +23,7 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(target_os = "linux")]
 mod agent {
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
     use std::ffi::CString;
     use std::fs::OpenOptions;
     use std::io;
@@ -72,8 +72,9 @@ mod agent {
     /// What the queue thread and the snapshot thread share.
     struct Shared {
         journal: Option<Writer>,
-        /// Sequence numbers of the writes taken but not yet completed.
-        in_flight: BTreeSet<u64>,
+        /// The writes taken but not yet completed: sequence number, and where the record
+        /// starts in the journal.
+        in_flight: BTreeMap<u64, u64>,
     }
 
     impl Shared {
@@ -81,9 +82,12 @@ mod agent {
             self.journal.as_ref().map_or(0, |j| j.next_seq())
         }
 
-        /// The first write a snapshot started now may miss.
-        fn first_unsettled(&self) -> u64 {
-            self.in_flight.first().copied().unwrap_or(self.next_seq())
+        /// The first write a snapshot started now may miss, and where its record starts.
+        fn first_unsettled(&self) -> (u64, u64) {
+            let end = self.journal.as_ref().map_or(0, |j| j.end());
+            self.in_flight
+                .first_key_value()
+                .map_or((self.next_seq(), end), |(&seq, &at)| (seq, at))
         }
     }
 
@@ -207,7 +211,14 @@ mod agent {
             let unclean = !args.recover && j.last_kind().is_some_and(|k| k != Kind::Stop);
             if unclean || snapshot::list(&args.journal_dir)?.is_empty() {
                 let seq = j.next_seq();
-                let s = snapshot::take(&args.backing, &args.journal_dir, seq, now_ns, || seq)?;
+                let s = snapshot::take(
+                    &args.backing,
+                    &args.journal_dir,
+                    seq,
+                    j.end(),
+                    now_ns,
+                    || seq,
+                )?;
                 let why = if unclean {
                     ", the last stop was not clean"
                 } else {
@@ -219,7 +230,7 @@ mod agent {
         let journal_fd = journal.as_ref().map(|j| j.file().as_raw_fd());
         let shared = Arc::new(Mutex::new(Shared {
             journal,
-            in_flight: BTreeSet::new(),
+            in_flight: BTreeMap::new(),
         }));
 
         if !args.no_journal && !args.snapshot_every.is_zero() {
@@ -238,7 +249,7 @@ mod agent {
             std::thread::spawn(move || loop {
                 std::thread::sleep(Duration::from_nanos(due.saturating_sub(now_ns())));
                 due = now_ns() + every_ns;
-                let (seq, next) = {
+                let ((seq, offset), next) = {
                     let s = shared.lock().unwrap();
                     (s.first_unsettled(), s.next_seq())
                 };
@@ -247,7 +258,7 @@ mod agent {
                     continue;
                 }
                 let upto = || shared.lock().unwrap().next_seq();
-                match snapshot::take(&backing_path, &dir, seq, now_ns, upto) {
+                match snapshot::take(&backing_path, &dir, seq, offset, now_ns, upto) {
                     Ok(s) => {
                         log::info!(
                             "snapshot from #{} to #{} in {} ms",
@@ -433,10 +444,11 @@ mod agent {
                         offset: off,
                         len: bytes,
                     };
+                    let at = j.end();
                     if j.append(&h, &buf[..bytes as usize]).is_err() {
                         return -libc::EIO;
                     }
-                    s.in_flight.insert(n);
+                    s.in_flight.insert(n, at);
                     seq = Some(n);
                 }
                 let sqe = opcode::Write::new(types::Fixed(1), buf.as_ptr(), bytes)
