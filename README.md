@@ -15,6 +15,16 @@ Two rules hold the project together:
 - **Every restore states its real precision.** A volume with no data is flagged before the restore,
   and a gap in the history is never shown as a quiet period.
 
+## Try it
+
+```sh
+go build -o bin/backreel ./cmd/backreel
+bin/backreel record --context my-dev-cluster   # writes ./backreel-history until Ctrl-C
+bin/backreel history deploy/api -n prod
+bin/backreel at 14:32:07 -n prod
+bin/backreel diff 14:30:00 14:32:07 -n prod
+```
+
 ## Status
 
 **Phase 0 — foundations**
@@ -22,7 +32,12 @@ Two rules hold the project together:
 - [x] Repository, license, guardrails against secrets, CI
 - [x] A ublk prototype: PostgreSQL on a userspace block device, recovered after its daemon was killed
 
-Next: the object recorder, then the block journal.
+**Phase 1 — the object recorder**
+
+- [x] Every resource recorded through the API: keyframes, events, gaps
+- [x] `history`, `at` and `diff` read the history without a cluster
+- [ ] A namespace restored as it was, after a dry run and a diff
+- [ ] Secrets encrypted, the history sent to S3
 
 ## License
 

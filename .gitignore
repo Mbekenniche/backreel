@@ -1,5 +1,7 @@
 # ── Go ─────────────────────────────────────────────────────────────────
 /bin/
+# The history a local run of backreel writes by default.
+/backreel-history/
 *.exe
 *.test
 *.out
