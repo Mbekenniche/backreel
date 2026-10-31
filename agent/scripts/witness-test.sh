@@ -14,6 +14,7 @@
 #
 # Runs on Linux with ublk_drv loaded, PostgreSQL 16 and the agent built, as a user
 # allowed to sudo. Usage: witness-test.sh [seconds of load] [random instants] [kills]
+# With ON=loop, the agent serves the disk from a loop device rather than from its file.
 set -euo pipefail
 
 DURATION=${1:-120}
@@ -38,6 +39,7 @@ cleanup() {
     for _ in $(seq 50); do sudo kill -0 "$AGENT_PID" 2>/dev/null || break; sleep 0.2; done
   fi
   rm -f "${WITNESS_SH:-}"
+  [ "${BACKING:-}" != "$WORK/disk.img" ] && [ -n "${BACKING:-}" ] && sudo losetup -d "$BACKING" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -46,14 +48,14 @@ trap cleanup EXIT
 start_agent() {
   local log="$WORK/agent-$1.log"
   shift
-  sudo setsid "$BIN/backreel-agent" --backing "$WORK/disk.img" --journal-dir "$WORK/journal" \
+  sudo setsid "$BIN/backreel-agent" --backing "$BACKING" --journal-dir "$WORK/journal" \
     --snapshot-every 45s "$@" </dev/null >"$log" 2>&1 &
   # Not a job of this shell: the kills below are not news to report.
   disown
   for _ in $(seq 300); do grep -q 'dev id' "$log" && break; sleep 0.1; done
   grep -q 'dev id' "$log" || { echo "the agent did not start:"; cat "$log"; exit 1; }
   # The agent itself, not the sudo that started it.
-  AGENT_PID=$(pgrep -nf "^$BIN/backreel-agent --backing $WORK/disk.img")
+  AGENT_PID=$(pgrep -nf "^$BIN/backreel-agent --backing $BACKING")
   ID=$(grep -o 'dev id [0-9]*' "$log" | head -1 | awk '{print $3}')
 }
 
@@ -70,6 +72,8 @@ EOF
 
 sudo rm -rf "$WORK" && mkdir -p "$WORK"
 fallocate -l 2G "$WORK/disk.img"
+BACKING=$WORK/disk.img
+[ "${ON:-file}" = loop ] && BACKING=$(sudo losetup -f --show "$WORK/disk.img")
 start_agent 0
 DEV=/dev/ublkb$ID
 echo "agent pid $AGENT_PID serves $DEV"
@@ -125,7 +129,7 @@ sudo -u postgres psql -p $PORT -Atc "select extract(epoch from t) from witness" 
 LIVE_LOST=$(missing "$WORK/rows" inf)
 echo "$ACKED witness rows acknowledged, $LIVE_LOST missing on the live disk; $(grep -E '^tps' "$WORK/pgbench.log" | head -1)"
 [ "$LIVE_LOST" -eq 0 ] || exit 1
-echo "journal: $(sudo du -h "$WORK/journal/journal.bin" | cut -f1), snapshots: $(sudo ls "$WORK/journal" | grep -c '\.meta$')"
+echo "journal: $(sudo du -ch "$WORK"/journal/seg-* | tail -1 | cut -f1) in $(sudo ls "$WORK/journal" | grep -c '^seg-') segments, snapshots: $(sudo ls "$WORK/journal" | grep -c '\.meta$')"
 
 RANDOM_INSTANTS=$(python3 -c "import random; print(' '.join(f'{$START + 10 + random.random() * ($END - $START - 15):.3f}' for _ in range($INSTANTS)))")
 SECTORS=$(($(stat -c %s "$WORK/disk.img") / 512))

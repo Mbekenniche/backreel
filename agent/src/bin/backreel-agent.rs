@@ -1,7 +1,8 @@
 //! backreel-agent serves a ublk disk over a backing file and journals every write to it.
 //!
-//! A write goes to the journal and to the backing file at once, through io_uring, its
-//! record at a place reserved at the end of the journal. It is acknowledged once its
+//! The disk is stored in a file or a block device. A write goes to the journal and to
+//! the disk at once, through io_uring, its record at a place reserved at the end of the
+//! journal's open segment. It is acknowledged once its
 //! record and every record before it are in the journal: whatever a crash leaves out of
 //! the journal was never acknowledged, and the kernel gives it again to the agent that
 //! takes over. The disk declares a volatile write cache and FUA, so the kernel sends
@@ -25,10 +26,10 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(target_os = "linux")]
 mod agent {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
     use std::ffi::CString;
-    use std::fs::OpenOptions;
-    use std::io;
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, Seek, SeekFrom};
     use std::os::unix::io::AsRawFd;
     use std::path::PathBuf;
     use std::rc::Rc;
@@ -36,8 +37,8 @@ mod agent {
     use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result};
-    use backreel_agent::journal::{self, now_ns, Header, Kind, Writer};
-    use backreel_agent::{replay, snapshot};
+    use backreel_agent::journal::{self, now_ns, Full, Header, Kind, Place, Writer};
+    use backreel_agent::snapshot;
     use clap::Parser;
     use event_listener::Event;
     use io_uring::{opcode, squeue, types};
@@ -46,15 +47,21 @@ mod agent {
     use libublk::uring_async::ublk_submit_sqe_async;
     use libublk::{ctrl::UblkCtrl, BufDesc, UblkError, UblkFlags};
 
-    /// Serve a ublk disk over a backing file, and journal every write to it.
+    /// Serve a ublk disk over a backing file or block device, and journal every write to it.
     #[derive(Parser)]
     struct Args {
-        /// File the disk is stored in.
+        /// File or block device the disk is stored in.
         #[arg(long)]
         backing: PathBuf,
         /// Directory of the journal and the snapshots.
         #[arg(long)]
         journal_dir: PathBuf,
+        /// Size at which a segment of the journal is closed, in MiB.
+        #[arg(long, default_value_t = 4)]
+        segment_mib: u64,
+        /// Age at which a segment of the journal holding records is closed.
+        #[arg(long, default_value = "1s", value_parser = humantime::parse_duration)]
+        segment_every: Duration,
         /// ublk device id; -1 picks a free one.
         #[arg(long, default_value_t = -1)]
         id: i32,
@@ -72,18 +79,16 @@ mod agent {
         depth: u16,
     }
 
-    /// What the queue thread and the snapshot thread share.
+    /// What the queue thread, the segment thread and the snapshot thread share.
     struct Shared {
         journal: Option<Writer>,
-        /// The records taken but not yet settled: sequence number, and where the record
-        /// starts in the journal. A write settles once acknowledged, a FLUSH marker once
-        /// in the journal.
-        in_flight: BTreeMap<u64, u64>,
+        /// The records taken but not yet settled. A write settles once acknowledged, a
+        /// FLUSH marker once in the journal.
+        in_flight: BTreeSet<u64>,
         /// The records whose place is reserved but that are not in the journal yet.
         unwritten: BTreeSet<u64>,
-        /// The last FLUSH marker made durable, with every record before it: where it
-        /// starts in the journal, and its sequence number.
-        durable: Option<(u64, u64)>,
+        /// The segments that take no more records, until they are closed.
+        full: Vec<Full>,
     }
 
     impl Shared {
@@ -91,12 +96,9 @@ mod agent {
             self.journal.as_ref().map_or(0, |j| j.next_seq())
         }
 
-        /// The first write a snapshot started now may miss, and where its record starts.
-        fn first_unsettled(&self) -> (u64, u64) {
-            let end = self.journal.as_ref().map_or(0, |j| j.end());
-            self.in_flight
-                .first_key_value()
-                .map_or((self.next_seq(), end), |(&seq, &at)| (seq, at))
+        /// The first write a snapshot started now may miss.
+        fn first_unsettled(&self) -> u64 {
+            self.in_flight.first().copied().unwrap_or(self.next_seq())
         }
     }
 
@@ -193,31 +195,26 @@ mod agent {
             log::info!("taking over disk {}", args.id);
         }
         std::fs::create_dir_all(&args.journal_dir)?;
-        let backing = OpenOptions::new()
+        let mut backing = OpenOptions::new()
             .read(true)
             .write(true)
             .open(&args.backing)
             .with_context(|| format!("open {}", args.backing.display()))?;
-        let size = backing.metadata()?.len();
+        // The size of a block device is not its length in the metadata.
+        let size = backing.seek(SeekFrom::End(0))?;
 
-        let journal_path = replay::journal_path(&args.journal_dir);
         let journal = if args.no_journal {
             None
         } else {
             let started = Instant::now();
-            // Read from the last durable FLUSH marker written down, or else from the last
-            // snapshot: a takeover stays short however long the journal grows.
-            let mut starts: Vec<_> = journal::read_position(&journal_path).into_iter().collect();
-            starts.extend(
-                snapshot::list(&args.journal_dir)?
-                    .last()
-                    .map(|s| (s.offset, s.seq)),
-            );
-            let j = Writer::open_from(&journal_path, &starts).context("open the journal")?;
+            // Only the segments not closed are read: a takeover stays short however long
+            // the journal grows.
+            let j = Writer::open(&args.journal_dir, args.segment_mib << 20)
+                .context("open the journal")?;
             log::info!(
-                "journal opened at #{}, {} MB read in {} ms",
+                "journal opened at #{}, {} KiB read in {} ms",
                 j.next_seq(),
-                j.scanned() >> 20,
+                j.scanned() >> 10,
                 started.elapsed().as_millis()
             );
             Some(j)
@@ -229,14 +226,7 @@ mod agent {
             let unclean = !args.recover && j.last_kind().is_some_and(|k| k != Kind::Stop);
             if unclean || snapshot::list(&args.journal_dir)?.is_empty() {
                 let seq = j.next_seq();
-                let s = snapshot::take(
-                    &args.backing,
-                    &args.journal_dir,
-                    seq,
-                    j.end(),
-                    now_ns,
-                    || Ok(seq),
-                )?;
+                let s = snapshot::take(&args.backing, &args.journal_dir, seq, now_ns, || Ok(seq))?;
                 let why = if unclean {
                     ", the last stop was not clean"
                 } else {
@@ -245,31 +235,47 @@ mod agent {
                 log::info!("exact snapshot {}{why}", s.path.display());
             }
         }
-        let journal_fd = journal.as_ref().map(|j| j.file().as_raw_fd());
-        let journal_file = journal.as_ref().map(|j| j.file().try_clone()).transpose()?;
         let shared = Arc::new(Mutex::new(Shared {
             journal,
-            in_flight: BTreeMap::new(),
+            in_flight: BTreeSet::new(),
             unwritten: BTreeSet::new(),
-            durable: None,
+            full: Vec::new(),
         }));
 
         if !args.no_journal {
-            // Every second, the last durable FLUSH marker is written down for the next
-            // opening of the journal to start from.
-            let shared = shared.clone();
-            std::thread::spawn(move || {
-                let mut written = None;
-                loop {
-                    std::thread::sleep(Duration::from_secs(1));
-                    let durable = shared.lock().unwrap().durable;
-                    if let Some((offset, seq)) = durable.filter(|_| durable != written) {
-                        match journal::write_position(&journal_path, offset, seq) {
-                            Ok(()) => written = durable,
-                            Err(e) => log::error!("write the journal position: {e}"),
-                        }
+            // The open segment is taken out of use once old enough, and a full segment is
+            // closed once all its records are written. It stays listed until then, so that
+            // a FLUSH makes it durable meanwhile.
+            let (shared, every) = (shared.clone(), args.segment_every.as_nanos() as u64);
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(10));
+                let ready: Vec<Full> = {
+                    let mut guard = shared.lock().unwrap();
+                    let s = &mut *guard;
+                    let j = s.journal.as_mut().unwrap();
+                    if j.opened_ns()
+                        .is_some_and(|t| now_ns().saturating_sub(t) >= every)
+                    {
+                        s.full.extend(j.seal());
+                    }
+                    let first_unwritten = s.unwritten.first().copied();
+                    s.full
+                        .iter()
+                        .filter(|f| first_unwritten.is_none_or(|u| f.last_seq < u))
+                        .cloned()
+                        .collect()
+                };
+                for f in &ready {
+                    if let Err(e) = f.close() {
+                        log::error!("close {}: {e}", f.path.display());
                     }
                 }
+                let closed: Vec<_> = ready.into_iter().map(|f| f.path).collect();
+                shared
+                    .lock()
+                    .unwrap()
+                    .full
+                    .retain(|f| !closed.contains(&f.path));
             });
         }
 
@@ -289,7 +295,7 @@ mod agent {
             std::thread::spawn(move || loop {
                 std::thread::sleep(Duration::from_nanos(due.saturating_sub(now_ns())));
                 due = now_ns() + every_ns;
-                let ((seq, offset), next) = {
+                let (seq, next) = {
                     let s = shared.lock().unwrap();
                     (s.first_unsettled(), s.next_seq())
                 };
@@ -297,13 +303,8 @@ mod agent {
                 if last == Some(next) {
                     continue;
                 }
-                let upto = || {
-                    if let Some(f) = &journal_file {
-                        f.sync_data()?;
-                    }
-                    Ok(shared.lock().unwrap().next_seq())
-                };
-                match snapshot::take(&backing_path, &dir, seq, offset, now_ns, upto) {
+                let upto = || Ok(shared.lock().unwrap().next_seq());
+                match snapshot::take(&backing_path, &dir, seq, now_ns, upto) {
                     Ok(s) => {
                         log::info!(
                             "snapshot from #{} to #{} in {} ms",
@@ -348,14 +349,11 @@ mod agent {
         let backing_fd = backing.as_raw_fd();
         let init = move |dev: &mut UblkDev| {
             let tgt = &mut dev.tgt;
-            // Fixed file 1: the backing file; fixed file 2: the journal.
+            // Fixed file 1: the disk. The segments of the journal change, and go through
+            // plain file descriptors.
             let n = tgt.nr_fds as usize;
             tgt.fds[n] = backing_fd;
             tgt.nr_fds += 1;
-            if let Some(fd) = journal_fd {
-                tgt.fds[n + 1] = fd;
-                tgt.nr_fds += 1;
-            }
             tgt.dev_size = size;
             tgt.params = libublk::sys::ublk_params {
                 types: libublk::sys::UBLK_PARAM_TYPE_BASIC,
@@ -384,10 +382,13 @@ mod agent {
             move |qid, dev: &_| queue(qid, dev, ctx.clone()),
             |c: &UblkCtrl| c.dump(),
         )?;
-        // The disk is stopped and every request completed: the disk file holds every
-        // write of the journal, and a STOP marker says so once both are durable.
+        // The disk is stopped and every request completed: the disk holds every write of
+        // the journal, and a STOP marker says so once both are durable. Every segment is
+        // closed.
         backing.sync_data()?;
-        if let Some(j) = shared.lock().unwrap().journal.as_mut() {
+        let mut guard = shared.lock().unwrap();
+        let s = &mut *guard;
+        if let Some(j) = s.journal.as_mut() {
             let seq = j.take_seq();
             let h = Header {
                 kind: Kind::Stop,
@@ -396,8 +397,11 @@ mod agent {
                 offset: 0,
                 len: 0,
             };
-            j.append(&h, &[])?;
-            j.sync()?;
+            s.full.extend(j.append(&h, &[])?);
+            for f in s.full.drain(..) {
+                f.close()?;
+            }
+            j.close()?;
         }
         // A disk taken over is not removed with its control, as one added is.
         if args.recover {
@@ -437,7 +441,7 @@ mod agent {
         }
 
         /// Writes a record at its reserved place, then lets the records after it go.
-        async fn write_record(&self, h: &Header, at: u64, data: &[u8]) -> i32 {
+        async fn write_record(&self, h: &Header, place: &Place, data: &[u8]) -> i32 {
             let head = journal::head(h, data);
             let iov = [
                 libc::iovec {
@@ -449,10 +453,9 @@ mod agent {
                     iov_len: data.len(),
                 },
             ];
-            let sqe = opcode::Writev::new(types::Fixed(2), iov.as_ptr(), 2)
-                .offset(at)
-                .build()
-                .flags(squeue::Flags::FIXED_FILE);
+            let sqe = opcode::Writev::new(types::Fd(place.file.as_raw_fd()), iov.as_ptr(), 2)
+                .offset(place.at)
+                .build();
             let r = match submit(sqe).await {
                 n if n as usize == head.len() + data.len() => 0,
                 n if n < 0 => n,
@@ -464,20 +467,25 @@ mod agent {
         }
 
         /// Takes a sequence number and reserves the place of a record of `len` bytes.
-        fn take(&self, kind: Kind, offset: u64, len: u32) -> (Header, u64) {
-            let mut s = self.shared.lock().unwrap();
+        fn take(&self, kind: Kind, offset: u64, len: u32) -> io::Result<(Header, Place)> {
+            let mut guard = self.shared.lock().unwrap();
+            let s = &mut *guard;
             let j = s.journal.as_mut().unwrap();
             let h = Header {
                 kind,
-                seq: j.take_seq(),
+                seq: j.next_seq(),
                 time_ns: now_ns(),
                 offset,
                 len,
             };
-            let at = j.reserve(if kind == Kind::Write { len as usize } else { 0 });
-            s.in_flight.insert(h.seq, at);
+            let data_len = if kind == Kind::Write { len as usize } else { 0 };
+            let (place, full) = j.reserve(h.seq, data_len)?;
+            // Taken only once its place is: a number taken without a record would be a gap.
+            j.take_seq();
+            s.full.extend(full);
+            s.in_flight.insert(h.seq);
             s.unwritten.insert(h.seq);
-            (h, at)
+            Ok((h, place))
         }
     }
 
@@ -528,6 +536,20 @@ mod agent {
             .flags(squeue::Flags::FIXED_FILE)
     }
 
+    /// Makes the files durable, one after the other.
+    async fn datasync_files(files: &[Arc<File>]) -> i32 {
+        for f in files {
+            let sqe = opcode::Fsync::new(types::Fd(f.as_raw_fd()))
+                .flags(types::FsyncFlags::DATASYNC)
+                .build();
+            let r = submit(sqe).await;
+            if r < 0 {
+                return r;
+            }
+        }
+        0
+    }
+
     async fn handle(q: &UblkQueue<'_>, tag: u16, buf: &mut [u8], ctx: &Ctx) -> i32 {
         let iod = q.get_iod(tag);
         let op = iod.op_flags & 0xff;
@@ -549,9 +571,15 @@ mod agent {
                     .build()
                     .flags(squeue::Flags::FIXED_FILE);
                 let mut res = if ctx.journaled {
-                    let (h, at) = ctx.take(Kind::Write, off, bytes);
+                    let (h, place) = match ctx.take(Kind::Write, off, bytes) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            log::error!("journal: {e}");
+                            return -libc::EIO;
+                        }
+                    };
                     let (journal, disk) =
-                        smol::future::zip(ctx.write_record(&h, at, data), submit(disk)).await;
+                        smol::future::zip(ctx.write_record(&h, &place, data), submit(disk)).await;
                     ctx.written_before(h.seq).await;
                     ctx.shared.lock().unwrap().in_flight.remove(&h.seq);
                     if journal < 0 {
@@ -576,30 +604,42 @@ mod agent {
     }
 
     /// Records the point with a FLUSH marker, then, once every record before it is in
-    /// the journal, makes the disk file and the journal durable at once. One sync of the
-    /// journal is enough: it is read in order and checked record by record, so a marker
-    /// that a crash kept while losing a record before it is never reached.
+    /// the journal, makes the disk and the journal durable at once. One sync of each
+    /// segment is enough: the journal is read in order and checked record by record, so a
+    /// marker that a crash kept while losing a record before it is never reached.
     async fn flush(ctx: &Ctx) -> i32 {
         if !ctx.journaled {
             return submit(datasync(1)).await;
         }
-        let (h, at) = ctx.take(Kind::Flush, 0, 0);
-        let r = ctx.write_record(&h, at, &[]).await;
+        let (h, place) = match ctx.take(Kind::Flush, 0, 0) {
+            Ok(t) => t,
+            Err(e) => {
+                log::error!("journal: {e}");
+                return -libc::EIO;
+            }
+        };
+        let r = ctx.write_record(&h, &place, &[]).await;
         ctx.written_before(h.seq).await;
         ctx.shared.lock().unwrap().in_flight.remove(&h.seq);
         if r < 0 {
             return r;
         }
-        let (disk, journal) = smol::future::zip(submit(datasync(1)), submit(datasync(2))).await;
-        if disk < 0 {
-            return disk;
-        }
-        if journal >= 0 {
-            let mut s = ctx.shared.lock().unwrap();
-            if !s.durable.is_some_and(|(_, seq)| seq >= h.seq) {
-                s.durable = Some((at, h.seq));
-            }
-        }
-        journal
+        // The disk, the marker's segment, and the full segments not closed yet, which may
+        // hold records before it: all synced at once.
+        let full: Vec<_> = ctx
+            .shared
+            .lock()
+            .unwrap()
+            .full
+            .iter()
+            .map(|f| f.file.clone())
+            .collect();
+        let segment = std::slice::from_ref(&place.file);
+        let ((disk, open), full) = smol::future::zip(
+            smol::future::zip(submit(datasync(1)), datasync_files(segment)),
+            datasync_files(&full),
+        )
+        .await;
+        [disk, open, full].into_iter().find(|&r| r < 0).unwrap_or(0)
     }
 }

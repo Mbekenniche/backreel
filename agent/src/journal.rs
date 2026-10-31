@@ -1,14 +1,21 @@
-//! The journal file: records one after the other, each a 40-byte header and, for a
-//! write, its data. A CRC covers both, so a record cut short by a crash is detected
-//! and the journal ends before it.
+//! The journal: records one after the other, each a 40-byte header and, for a write, its
+//! data. A CRC covers both, so a record cut short by a crash is detected and the journal
+//! ends before it.
+//!
+//! The records go into segments of a few MiB, each a file named after the sequence number
+//! of its first record: seg-<seq>.open while records go into it, seg-<seq>.jnl once
+//! closed, durable and never written again. Sequence numbers follow each other with no
+//! gap, from one segment to the next too: a gap ends the journal, as a damaged record
+//! does.
 //!
 //! Header, little-endian: magic u32, kind u8, 3 bytes of padding, seq u64, time_ns u64,
 //! offset u64, len u32, crc u32.
 
-use std::fs::{File, OpenOptions};
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, Read};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAGIC: u32 = u32::from_le_bytes(*b"BRJ1");
@@ -22,7 +29,7 @@ pub enum Kind {
     /// A point where the disk and the journal were durable: every record before it
     /// is part of the consistent state.
     Flush = 2,
-    /// The agent stopped cleanly: the disk file holds every write before it, durably.
+    /// The agent stopped cleanly: the disk holds every write before it, durably.
     Stop = 3,
 }
 
@@ -37,12 +44,12 @@ pub struct Header {
     pub len: u32,
 }
 
-/// One record read back, with its place in the file.
+/// One record read back, with its place in its segment.
 #[derive(Debug)]
 pub struct Record {
     pub header: Header,
     pub data: Vec<u8>,
-    /// Offset of the record in the journal file.
+    /// Offset of the record in its segment.
     pub at: u64,
 }
 
@@ -76,60 +83,166 @@ fn encode(h: &Header, data: &[u8]) -> Vec<u8> {
     b
 }
 
-/// Appends records to a journal file. Each append is one pwrite at the end, so the
-/// records follow each other with no hole, in the order of the calls.
-pub struct Writer {
-    file: File,
+/// A segment file of the journal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Segment {
+    /// The sequence number of its first record.
+    pub first_seq: u64,
+    pub path: PathBuf,
+    /// Durable, and never written again.
+    pub closed: bool,
+}
+
+fn segment_path(dir: &Path, first_seq: u64, closed: bool) -> PathBuf {
+    let ext = if closed { "jnl" } else { "open" };
+    dir.join(format!("seg-{first_seq:020}.{ext}"))
+}
+
+/// Lists the segments in dir, in order.
+pub fn segments(dir: &Path) -> io::Result<Vec<Segment>> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let Some(rest) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("seg-"))
+        else {
+            continue;
+        };
+        let (num, closed) = match (rest.strip_suffix(".jnl"), rest.strip_suffix(".open")) {
+            (Some(n), _) => (n, true),
+            (_, Some(n)) => (n, false),
+            _ => continue,
+        };
+        if let Ok(first_seq) = num.parse() {
+            out.push(Segment {
+                first_seq,
+                path,
+                closed,
+            });
+        }
+    }
+    out.sort_by_key(|s| s.first_seq);
+    Ok(out)
+}
+
+/// Where a record goes: the file of its segment, and the offset in it.
+#[derive(Clone, Debug)]
+pub struct Place {
+    pub file: Arc<File>,
+    pub at: u64,
+}
+
+/// A segment that takes no more records. Once its records are written, `close` makes it
+/// durable and marks it closed.
+#[derive(Clone, Debug)]
+pub struct Full {
+    pub path: PathBuf,
+    pub file: Arc<File>,
+    /// The sequence number of its last record.
+    pub last_seq: u64,
+}
+
+impl Full {
+    pub fn close(&self) -> io::Result<()> {
+        self.file.sync_data()?;
+        fs::rename(&self.path, self.path.with_extension("jnl"))
+    }
+}
+
+/// The segment records go into.
+struct Open {
+    path: PathBuf,
+    file: Arc<File>,
     end: u64,
+    last_seq: u64,
+    opened_ns: u64,
+}
+
+impl Open {
+    fn into_full(self) -> Option<Full> {
+        (self.end > 0).then_some(Full {
+            path: self.path,
+            file: self.file,
+            last_seq: self.last_seq,
+        })
+    }
+}
+
+/// Appends records to the journal, in its open segment, and opens a new segment when the
+/// open one is full.
+pub struct Writer {
+    dir: PathBuf,
+    max_bytes: u64,
+    open: Option<Open>,
     next_seq: u64,
     last_kind: Option<Kind>,
     scanned: u64,
 }
 
 impl Writer {
-    /// Opens the journal in path, creating it if needed. The records after the last
-    /// valid one, cut short by a crash, are cut off; the numbering goes on after it.
-    pub fn open(path: &Path) -> io::Result<Writer> {
-        Writer::open_from(path, &[])
-    }
-
-    /// Opens the journal like `open`, but reads it only from the latest of `starts`
-    /// that holds. A start is where a record starts and its sequence number, at a point
-    /// where every record before it was durable: it holds when that record is there.
-    /// When none holds, the whole journal is read.
-    pub fn open_from(path: &Path, starts: &[(u64, u64)]) -> io::Result<Writer> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        let len = file.metadata()?.len();
-        let mut starts = starts.to_vec();
-        starts.sort_by_key(|&(_, seq)| std::cmp::Reverse(seq));
-        let mut from = (0, 1);
-        for (offset, seq) in starts {
-            let holds = offset == len
-                || offset < len
-                    && Reader::at(file.try_clone()?, offset)?
-                        .next_record()?
-                        .is_some_and(|rec| rec.header.seq == seq);
-            if holds {
-                from = (offset, seq);
-                break;
+    /// Opens the journal in dir, creating it if needed, with segments of at most
+    /// `max_bytes`. Only the segments not closed are read, and the last closed one:
+    /// whatever a crash cut short, or left after a gap, is cut off, and the numbering
+    /// goes on after the last valid record.
+    pub fn open(dir: &Path, max_bytes: u64) -> io::Result<Writer> {
+        fs::create_dir_all(dir)?;
+        let segs = segments(dir)?;
+        let mut w = Writer {
+            dir: dir.to_path_buf(),
+            max_bytes,
+            open: None,
+            next_seq: 1,
+            last_kind: None,
+            scanned: 0,
+        };
+        let mut next = None;
+        let last_closed = segs.iter().rfind(|s| s.closed);
+        if let Some(seg) = last_closed {
+            let s = scan(&seg.path, seg.first_seq)?;
+            w.scanned += s.end;
+            next = s.last_seq.map(|seq| seq + 1);
+            w.last_kind = s.last_kind;
+        }
+        let mut cut = false;
+        for seg in &segs {
+            if seg.closed || last_closed.is_some_and(|c| seg.first_seq < c.first_seq) {
+                continue;
+            }
+            // After a damaged record or a gap, nothing is part of the journal.
+            if cut || next.is_some_and(|n| seg.first_seq != n) {
+                cut = true;
+                fs::remove_file(&seg.path)?;
+                continue;
+            }
+            let s = scan(&seg.path, seg.first_seq)?;
+            w.scanned += s.end;
+            let Some(last_seq) = s.last_seq else {
+                fs::remove_file(&seg.path)?;
+                continue;
+            };
+            cut = !s.whole;
+            let file = OpenOptions::new().read(true).write(true).open(&seg.path)?;
+            file.set_len(s.end)?;
+            // The cut is durable before anything is appended after it.
+            file.sync_data()?;
+            next = Some(last_seq + 1);
+            w.last_kind = s.last_kind;
+            let open = Open {
+                path: seg.path.clone(),
+                file: Arc::new(file),
+                end: s.end,
+                last_seq,
+                opened_ns: now_ns(),
+            };
+            // A segment followed by another one is complete: it is closed now.
+            if let Some(full) = w.open.replace(open).and_then(Open::into_full) {
+                full.close()?;
             }
         }
-        let (end, last, last_kind) = scan(&file, from.0)?;
-        file.set_len(end)?;
-        // The cut is durable before anything is appended after it.
-        file.sync_data()?;
-        Ok(Writer {
-            file,
-            end,
-            next_seq: last.map_or(from.1, |seq| seq + 1),
-            last_kind,
-            scanned: end - from.0,
-        })
+        w.next_seq = next.unwrap_or(1);
+        Ok(w)
     }
 
     /// The bytes of journal read on opening.
@@ -140,11 +253,6 @@ impl Writer {
     /// The kind of the last valid record found on opening; None for an empty journal.
     pub fn last_kind(&self) -> Option<Kind> {
         self.last_kind
-    }
-
-    /// Where the next record will start in the file.
-    pub fn end(&self) -> u64 {
-        self.end
     }
 
     /// The sequence number the next record will take.
@@ -159,70 +267,196 @@ impl Writer {
         seq
     }
 
-    /// Reserves the room of a record of `data_len` bytes at the end, and returns where it
-    /// starts. The caller writes the record there, its `head` then its data; until then
-    /// the journal reads as ending before it.
-    pub fn reserve(&mut self, data_len: usize) -> u64 {
-        let at = self.end;
-        self.end += (HEADER_LEN + data_len) as u64;
-        at
+    /// Reserves the place of the record `seq`, of `data_len` bytes of data, at the end of
+    /// the open segment; a new segment opens when that one is full. The caller writes the
+    /// record there, its `head` then its data; until then the journal reads as ending
+    /// before it. Returns the segment this filled, if any, to close once its records are
+    /// written.
+    pub fn reserve(&mut self, seq: u64, data_len: usize) -> io::Result<(Place, Option<Full>)> {
+        let len = (HEADER_LEN + data_len) as u64;
+        let full = match &self.open {
+            Some(o) if o.end > 0 && o.end + len > self.max_bytes => self.seal(),
+            _ => None,
+        };
+        if self.open.is_none() {
+            let path = segment_path(&self.dir, seq, false);
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            self.open = Some(Open {
+                path,
+                file: Arc::new(file),
+                end: 0,
+                last_seq: seq,
+                opened_ns: now_ns(),
+            });
+        }
+        let o = self.open.as_mut().unwrap();
+        let place = Place {
+            file: o.file.clone(),
+            at: o.end,
+        };
+        o.end += len;
+        o.last_seq = seq;
+        Ok((place, full))
     }
 
-    /// Appends a record and returns its size in the journal.
-    pub fn append(&mut self, h: &Header, data: &[u8]) -> io::Result<u64> {
-        let rec = encode(h, data);
-        self.file.write_all_at(&rec, self.end)?;
-        self.end += rec.len() as u64;
-        Ok(rec.len() as u64)
+    /// Appends a record at once, with a plain write. Returns the segment this filled, if
+    /// any, to close.
+    pub fn append(&mut self, h: &Header, data: &[u8]) -> io::Result<Option<Full>> {
+        let (place, full) = self.reserve(h.seq, data.len())?;
+        place.file.write_all_at(&encode(h, data), place.at)?;
+        Ok(full)
     }
 
-    /// Makes every record appended so far durable.
-    pub fn sync(&self) -> io::Result<()> {
-        self.file.sync_data()
+    /// Takes the open segment out of use when it holds any record, to close once its
+    /// records are written; the next record opens a new segment.
+    pub fn seal(&mut self) -> Option<Full> {
+        let o = self.open.take()?;
+        if o.end == 0 {
+            self.open = Some(o);
+            return None;
+        }
+        o.into_full()
     }
 
-    pub fn file(&self) -> &File {
-        &self.file
+    /// When the open segment, holding records, was opened.
+    pub fn opened_ns(&self) -> Option<u64> {
+        self.open
+            .as_ref()
+            .filter(|o| o.end > 0)
+            .map(|o| o.opened_ns)
+    }
+
+    /// The file of the open segment.
+    pub fn open_file(&self) -> Option<Arc<File>> {
+        self.open.as_ref().map(|o| o.file.clone())
+    }
+
+    /// Closes the open segment, once every record appended to it is written: for a
+    /// clean stop.
+    pub fn close(&mut self) -> io::Result<()> {
+        match self.open.take() {
+            Some(o) if o.end == 0 => fs::remove_file(&o.path),
+            Some(o) => o.into_full().map_or(Ok(()), |f| f.close()),
+            None => Ok(()),
+        }
     }
 }
 
-/// Finds, from offset on, the end of the valid records, the last sequence number and
-/// the last kind.
-fn scan(file: &File, offset: u64) -> io::Result<(u64, Option<u64>, Option<Kind>)> {
-    let mut r = Reader::at(file.try_clone()?, offset)?;
-    let (mut seq, mut kind) = (None, None);
-    while let Some(rec) = r.next_record()? {
-        seq = Some(rec.header.seq);
-        kind = Some(rec.header.kind);
-    }
-    Ok((r.offset, seq, kind))
+/// What reading a segment found.
+struct Scan {
+    /// Where the valid records end.
+    end: u64,
+    /// The records run to the end of the file.
+    whole: bool,
+    last_seq: Option<u64>,
+    last_kind: Option<Kind>,
 }
 
-/// The file, next to the journal, that keeps a start for `Writer::open_from`: the place
-/// and number of a FLUSH marker made durable, so that reopening reads only what came
-/// after it. Written often and without sync: one that does not hold is passed over.
-pub fn position_path(journal: &Path) -> PathBuf {
-    journal.with_extension("pos")
-}
-
-pub fn read_position(journal: &Path) -> Option<(u64, u64)> {
-    let text = std::fs::read_to_string(position_path(journal)).ok()?;
-    let field = |k: &str| -> Option<u64> {
-        text.lines()
-            .find_map(|l| l.strip_prefix(k)?.strip_prefix('=')?.parse().ok())
+/// Reads a segment up to its first record that is damaged or out of sequence.
+fn scan(path: &Path, first_seq: u64) -> io::Result<Scan> {
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut r = Reader::new(file);
+    let mut s = Scan {
+        end: 0,
+        whole: false,
+        last_seq: None,
+        last_kind: None,
     };
-    Some((field("offset")?, field("seq")?))
+    let mut expect = first_seq;
+    while let Some(rec) = r.next_record()? {
+        if rec.header.seq != expect {
+            break;
+        }
+        expect += 1;
+        s.end = r.offset();
+        s.last_seq = Some(rec.header.seq);
+        s.last_kind = Some(rec.header.kind);
+    }
+    s.whole = s.end == len;
+    Ok(s)
 }
 
-pub fn write_position(journal: &Path, offset: u64, seq: u64) -> io::Result<()> {
-    let path = position_path(journal);
-    let tmp = path.with_extension("pos.tmp");
-    std::fs::write(&tmp, format!("offset={offset}\nseq={seq}\n"))?;
-    std::fs::rename(&tmp, &path)
+/// Reads the journal from the record `from` on, segment after segment, up to the first
+/// record that is damaged, missing or out of sequence.
+pub struct JournalReader {
+    segs: std::vec::IntoIter<Segment>,
+    reader: Option<Reader<File>>,
+    from: u64,
+    /// The sequence number the next record must have.
+    expect: u64,
+    done: bool,
+    /// Set when reading stopped on a damaged record or a gap.
+    pub damaged: bool,
 }
 
-/// Reads a journal record by record, up to the first one that is incomplete or does
-/// not check out.
+impl JournalReader {
+    /// Starts at the segment that holds `from`. Fails when the journal no longer holds
+    /// it: its first segment starts after it.
+    pub fn new(dir: &Path, from: u64) -> io::Result<JournalReader> {
+        let mut segs = segments(dir)?;
+        if let Some(first) = segs.first().filter(|s| s.first_seq > from) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("the journal starts at #{}, after #{from}", first.first_seq),
+            ));
+        }
+        let start = segs.iter().rposition(|s| s.first_seq <= from).unwrap_or(0);
+        let segs = segs.split_off(start);
+        let expect = segs.first().map_or(from, |s| s.first_seq);
+        Ok(JournalReader {
+            segs: segs.into_iter(),
+            reader: None,
+            from,
+            expect,
+            done: false,
+            damaged: false,
+        })
+    }
+
+    /// Returns the next record, or None at the end of the journal or before a damaged
+    /// record or a gap.
+    pub fn next_record(&mut self) -> io::Result<Option<Record>> {
+        while !self.done {
+            if self.reader.is_none() {
+                let Some(seg) = self.segs.next() else {
+                    self.done = true;
+                    break;
+                };
+                if seg.first_seq != self.expect {
+                    self.stop();
+                    break;
+                }
+                self.reader = Some(Reader::new(File::open(&seg.path)?));
+            }
+            let r = self.reader.as_mut().unwrap();
+            match r.next_record()? {
+                None if r.damaged => self.stop(),
+                None => self.reader = None,
+                Some(rec) if rec.header.seq != self.expect => self.stop(),
+                Some(rec) => {
+                    self.expect += 1;
+                    if rec.header.seq >= self.from {
+                        return Ok(Some(rec));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn stop(&mut self) {
+        self.damaged = true;
+        self.done = true;
+    }
+}
+
+/// Reads a segment record by record, up to the first one that is incomplete or does not
+/// check out.
 pub struct Reader<R: Read> {
     r: BufReader<R>,
     offset: u64,
@@ -300,16 +534,6 @@ impl<R: Read> Reader<R> {
     }
 }
 
-impl Reader<File> {
-    /// Reads a journal from `offset`, where a record starts.
-    pub fn at(mut file: File, offset: u64) -> io::Result<Reader<File>> {
-        file.seek(SeekFrom::Start(offset))?;
-        let mut r = Reader::new(file);
-        r.offset = offset;
-        Ok(r)
-    }
-}
-
 fn read_full<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     let mut n = 0;
     while n < buf.len() {
@@ -325,201 +549,171 @@ fn read_full<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
 mod tests {
     use super::*;
 
-    fn write(seq: u64, offset: u64, data: &[u8]) -> (Header, Vec<u8>) {
-        (
-            Header {
-                kind: Kind::Write,
-                seq,
-                time_ns: seq * 1000,
-                offset,
-                len: data.len() as u32,
-            },
-            data.to_vec(),
-        )
+    /// Room for three 512-byte writes in a segment.
+    const SMALL: u64 = 3 * (HEADER_LEN as u64 + 512);
+
+    fn header(kind: Kind, seq: u64, offset: u64, len: usize) -> Header {
+        Header {
+            kind,
+            seq,
+            time_ns: seq * 1000,
+            offset,
+            len: len as u32,
+        }
+    }
+
+    /// Appends n writes of 512 bytes, closing the segments they fill.
+    fn writes(w: &mut Writer, n: u64) {
+        for _ in 0..n {
+            let seq = w.take_seq();
+            let full = w
+                .append(&header(Kind::Write, seq, seq * 512, 512), &[seq as u8; 512])
+                .unwrap();
+            if let Some(f) = full {
+                f.close().unwrap();
+            }
+        }
+    }
+
+    fn read_all(dir: &Path, from: u64) -> (Vec<u64>, bool) {
+        let mut r = JournalReader::new(dir, from).unwrap();
+        let seqs =
+            std::iter::from_fn(|| r.next_record().unwrap().map(|rec| rec.header.seq)).collect();
+        (seqs, r.damaged)
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        segments(dir)
+            .unwrap()
+            .iter()
+            .map(|s| s.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
     }
 
     #[test]
-    fn records_round_trip_and_numbering_goes_on() {
+    fn records_go_into_segments_and_read_back_in_order() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("journal.bin");
-        let mut w = Writer::open(&path).unwrap();
-        for i in 0..3 {
-            let seq = w.take_seq();
-            let (h, d) = write(seq, i * 512, &[i as u8; 512]);
-            w.append(&h, &d).unwrap();
-        }
-        let seq = w.take_seq();
-        w.append(
-            &Header {
-                kind: Kind::Flush,
-                seq,
-                time_ns: 9,
-                offset: 0,
-                len: 0,
-            },
-            &[],
-        )
-        .unwrap();
-        drop(w);
-
-        let mut r = Reader::new(File::open(&path).unwrap());
-        let mut got = vec![];
-        while let Some(rec) = r.next_record().unwrap() {
-            got.push((rec.header.kind, rec.header.seq, rec.data.len()));
-        }
+        let mut w = Writer::open(dir.path(), SMALL).unwrap();
+        writes(&mut w, 7);
         assert_eq!(
-            got,
-            vec![
-                (Kind::Write, 1, 512),
-                (Kind::Write, 2, 512),
-                (Kind::Write, 3, 512),
-                (Kind::Flush, 4, 0)
+            names(dir.path()),
+            [
+                "seg-00000000000000000001.jnl",
+                "seg-00000000000000000004.jnl",
+                "seg-00000000000000000007.open"
             ]
         );
-        assert!(!r.damaged);
-        let mut w = Writer::open(&path).unwrap();
-        assert_eq!(w.next_seq(), 5);
-        assert_eq!(w.last_kind(), Some(Kind::Flush));
-
-        // A clean stop is what the journal ends with on the next opening.
-        let seq = w.take_seq();
-        let stop = Header {
-            kind: Kind::Stop,
-            seq,
-            time_ns: 10,
-            offset: 0,
-            len: 0,
-        };
-        w.append(&stop, &[]).unwrap();
+        assert_eq!(read_all(dir.path(), 1), ((1..=7).collect(), false));
+        assert_eq!(
+            read_all(dir.path(), 5),
+            ((5..=7).collect(), false),
+            "from the middle of a segment"
+        );
         drop(w);
-        assert_eq!(Writer::open(&path).unwrap().last_kind(), Some(Kind::Stop));
+
+        let mut w = Writer::open(dir.path(), SMALL).unwrap();
+        assert_eq!(w.next_seq(), 8);
+        assert_eq!(w.last_kind(), Some(Kind::Write));
+        // A clean stop closes the last segment, and is what the journal ends with.
+        let seq = w.take_seq();
+        assert!(w
+            .append(&header(Kind::Stop, seq, 0, 0), &[])
+            .unwrap()
+            .is_none());
+        w.close().unwrap();
+        assert!(segments(dir.path()).unwrap().iter().all(|s| s.closed));
+        let w = Writer::open(dir.path(), SMALL).unwrap();
+        assert_eq!((w.next_seq(), w.last_kind()), (9, Some(Kind::Stop)));
     }
 
     #[test]
     fn a_record_cut_short_ends_the_journal() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("journal.bin");
-        let mut w = Writer::open(&path).unwrap();
-        for i in 0..2u64 {
-            let seq = w.take_seq();
-            let (h, d) = write(seq, 0, &[7; 4096]);
-            w.append(&h, &d).unwrap();
-            let _ = i;
-        }
+        let mut w = Writer::open(dir.path(), SMALL).unwrap();
+        writes(&mut w, 5);
         drop(w);
-        // A crash in the middle of the second record.
-        let full = std::fs::metadata(&path).unwrap().len();
-        OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_len(full - 100)
-            .unwrap();
-
-        let mut r = Reader::new(File::open(&path).unwrap());
-        assert_eq!(r.next_record().unwrap().unwrap().header.seq, 1);
-        assert!(r.next_record().unwrap().is_none());
-        assert!(r.damaged);
+        // A crash in the middle of the fifth record, in the open segment.
+        let open = segments(dir.path()).unwrap().pop().unwrap();
+        let len = fs::metadata(&open.path).unwrap().len();
+        let f = OpenOptions::new().write(true).open(&open.path).unwrap();
+        f.set_len(len - 100).unwrap();
+        assert_eq!(read_all(dir.path(), 1), ((1..=4).collect(), true));
 
         // Reopening cuts the damaged tail off and numbers on after the last valid record.
-        let w = Writer::open(&path).unwrap();
-        assert_eq!(w.next_seq(), 2);
+        let w = Writer::open(dir.path(), SMALL).unwrap();
+        assert_eq!(w.next_seq(), 5);
         assert_eq!(
-            std::fs::metadata(&path).unwrap().len(),
-            (HEADER_LEN + 4096) as u64
+            fs::metadata(&open.path).unwrap().len(),
+            (HEADER_LEN + 512) as u64
         );
     }
 
-    /// A journal of ten writes, with where each record starts.
-    fn ten_writes(path: &Path) -> Vec<u64> {
-        let mut w = Writer::open(path).unwrap();
-        let mut starts = vec![];
-        for i in 0..10u64 {
-            starts.push(w.end());
-            let seq = w.take_seq();
-            let (h, d) = write(seq, i * 512, &[i as u8; 512]);
-            w.append(&h, &d).unwrap();
-        }
-        starts
-    }
-
     #[test]
-    fn reopening_from_a_start_reads_only_the_records_after_it() {
+    fn whatever_follows_a_gap_is_cut_off() {
+        // Two segments left open by a crash, the second after a record that never made
+        // it: the second only holds writes that were never acknowledged.
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("journal.bin");
-        let starts = ten_writes(&path);
-        let len = std::fs::metadata(&path).unwrap().len();
-        // Garble everything before the seventh record: reopening from it must not look.
-        let mut bytes = std::fs::read(&path).unwrap();
-        bytes[..starts[6] as usize].fill(0xff);
-        std::fs::write(&path, &bytes).unwrap();
+        let mut w = Writer::open(dir.path(), SMALL).unwrap();
+        writes(&mut w, 2);
+        let seq = w.take_seq();
+        let (_, full) = w.reserve(seq, 512).unwrap(); // #3, never written
+        assert!(full.is_none());
+        let seq = w.take_seq(); // #4, in a new segment
+        let (place, full) = w.reserve(seq, 512).unwrap();
+        assert!(full.is_some(), "the first segment is full");
+        let h = header(Kind::Write, seq, 0, 512);
+        place
+            .file
+            .write_all_at(&encode(&h, &[4; 512]), place.at)
+            .unwrap();
+        drop((w, full, place));
+        assert_eq!(read_all(dir.path(), 1), ((1..=2).collect(), true));
 
-        let w = Writer::open_from(&path, &[(starts[2], 3), (starts[6], 7)]).unwrap();
-        assert_eq!(w.next_seq(), 11);
-        assert_eq!(w.scanned(), len - starts[6]);
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), len, "nothing cut");
-    }
-
-    #[test]
-    fn a_start_that_does_not_hold_is_passed_over() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("journal.bin");
-        let starts = ten_writes(&path);
-        let len = std::fs::metadata(&path).unwrap().len();
-        // A wrong number, a place past the end, then one that holds.
-        let w =
-            Writer::open_from(&path, &[(starts[5], 9), (len + 40, 12), (starts[3], 4)]).unwrap();
-        assert_eq!((w.next_seq(), w.scanned()), (11, len - starts[3]));
-        // None holds: the whole journal is read.
-        let w = Writer::open_from(&path, &[(starts[5], 9)]).unwrap();
-        assert_eq!((w.next_seq(), w.scanned()), (11, len));
-        // A start at the very end: nothing to read, the numbering goes on from it.
-        let w = Writer::open_from(&path, &[(len, 11)]).unwrap();
-        assert_eq!((w.next_seq(), w.scanned()), (11, 0));
+        let w = Writer::open(dir.path(), SMALL).unwrap();
+        assert_eq!(w.next_seq(), 3);
+        assert_eq!(names(dir.path()), ["seg-00000000000000000001.open"]);
     }
 
     #[test]
     fn a_record_written_late_holds_back_the_ones_after_it() {
         // Two records reserved in turn, the second written first, as io_uring may.
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("journal.bin");
-        let mut w = Writer::open(&path).unwrap();
-        let (a, da) = write(w.take_seq(), 0, &[1; 512]);
-        let at_a = w.reserve(da.len());
-        let (b, db) = write(w.take_seq(), 512, &[2; 512]);
-        let at_b = w.reserve(db.len());
-        let file = w.file().try_clone().unwrap();
-        file.write_all_at(&head(&b, &db), at_b).unwrap();
-        file.write_all_at(&db, at_b + HEADER_LEN as u64).unwrap();
-        let seqs = |path: &Path| {
-            let mut r = Reader::new(File::open(path).unwrap());
-            std::iter::from_fn(|| r.next_record().unwrap().map(|rec| rec.header.seq))
-                .collect::<Vec<_>>()
-        };
+        let mut w = Writer::open(dir.path(), 1 << 20).unwrap();
+        let a = header(Kind::Write, w.take_seq(), 0, 512);
+        let (pa, _) = w.reserve(a.seq, 512).unwrap();
+        let b = header(Kind::Write, w.take_seq(), 512, 512);
+        let (pb, _) = w.reserve(b.seq, 512).unwrap();
+        pb.file.write_all_at(&encode(&b, &[2; 512]), pb.at).unwrap();
         assert_eq!(
-            seqs(&path),
+            read_all(dir.path(), 1).0,
             Vec::<u64>::new(),
             "the first record is not there yet"
         );
-        file.write_all_at(&head(&a, &da), at_a).unwrap();
-        file.write_all_at(&da, at_a + HEADER_LEN as u64).unwrap();
-        assert_eq!(seqs(&path), vec![1, 2]);
+        pa.file.write_all_at(&encode(&a, &[1; 512]), pa.at).unwrap();
+        assert_eq!(read_all(dir.path(), 1).0, vec![1, 2]);
+    }
+
+    #[test]
+    fn a_journal_that_no_longer_holds_a_record_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Writer::open(dir.path(), SMALL).unwrap();
+        writes(&mut w, 7);
+        // The first segment was sent away.
+        fs::remove_file(&segments(dir.path()).unwrap()[0].path).unwrap();
+        assert!(JournalReader::new(dir.path(), 2).is_err());
+        assert_eq!(read_all(dir.path(), 4), ((4..=7).collect(), false));
     }
 
     #[test]
     fn a_flipped_bit_is_caught() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("journal.bin");
-        let mut w = Writer::open(&path).unwrap();
-        let seq = w.take_seq();
-        let (h, d) = write(seq, 0, &[1; 512]);
-        w.append(&h, &d).unwrap();
+        let mut w = Writer::open(dir.path(), SMALL).unwrap();
+        writes(&mut w, 1);
         drop(w);
-        let mut bytes = std::fs::read(&path).unwrap();
+        let path = &segments(dir.path()).unwrap()[0].path;
+        let mut bytes = fs::read(path).unwrap();
         bytes[HEADER_LEN + 10] ^= 0x01;
-        std::fs::write(&path, &bytes).unwrap();
-        let mut r = Reader::new(File::open(&path).unwrap());
-        assert!(r.next_record().unwrap().is_none());
-        assert!(r.damaged);
+        fs::write(path, &bytes).unwrap();
+        assert_eq!(read_all(dir.path(), 1), (vec![], true));
     }
 }

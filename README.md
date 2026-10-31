@@ -65,7 +65,7 @@ Object Lock and a default retention, so that deleting the cluster, or the histor
 
 **Phase 3 — the block journal in Kubernetes**
 
-- [ ] The agent on a real disk, its journal cut into segments
+- [x] The agent on a real disk, its journal cut into segments
 - [ ] A CSI driver that wraps the real one and stacks the agent on each volume
 - [ ] The segments sent to S3, with a `VolumeSnapshot` as keyframe
 - [ ] A volume restored as it was at any instant

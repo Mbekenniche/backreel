@@ -5,14 +5,14 @@
 //! A disk rebuilt this way can later be brought forward to a later instant with only the
 //! writes in between: a state file next to it says where it stands.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
-use crate::journal::{Kind, Reader};
+use crate::journal::{JournalReader, Kind};
 use crate::snapshot::{self, Snapshot};
 
 /// What a replay did, and how close to the instant asked for it got.
@@ -31,18 +31,11 @@ pub struct Report {
     pub journal_damaged: bool,
 }
 
-/// The journal file in a journal directory.
-pub fn journal_path(dir: &Path) -> PathBuf {
-    dir.join("journal.bin")
-}
-
-/// Where a rebuilt disk stands: the snapshot it came from, the FLUSH it is at, and where
-/// that FLUSH starts in the journal.
+/// Where a rebuilt disk stands: the snapshot it came from, and the FLUSH it is at.
 #[derive(Debug, PartialEq, Eq)]
 struct State {
     snapshot: u64,
     flush: u64,
-    offset: u64,
 }
 
 fn state_path(out: &Path) -> PathBuf {
@@ -60,7 +53,6 @@ fn read_state(out: &Path) -> Option<State> {
     Some(State {
         snapshot: field("snapshot")?,
         flush: field("flush")?,
-        offset: field("offset")?,
     })
 }
 
@@ -68,17 +60,16 @@ fn write_state(out: &Path, s: &State) -> io::Result<()> {
     let path = state_path(out);
     let mut tmp = path.clone().into_os_string();
     tmp.push(".tmp");
-    let text = format!(
-        "snapshot={}\nflush={}\noffset={}\n",
-        s.snapshot, s.flush, s.offset
-    );
-    fs::write(&tmp, text)?;
+    fs::write(
+        &tmp,
+        format!("snapshot={}\nflush={}\n", s.snapshot, s.flush),
+    )?;
     fs::rename(&tmp, &path)
 }
 
-/// Finds the last FLUSH at or before at_ns, reading the journal from offset.
-fn last_flush(journal: &Path, offset: u64, at_ns: u64) -> Result<(Option<(u64, u64)>, bool)> {
-    let mut r = Reader::at(File::open(journal)?, offset)?;
+/// Finds the last FLUSH at or before at_ns, reading the journal from the record `from`.
+fn last_flush(dir: &Path, from: u64, at_ns: u64) -> Result<(Option<(u64, u64)>, bool)> {
+    let mut r = JournalReader::new(dir, from)?;
     let mut found = None;
     while let Some(rec) = r.next_record()? {
         if rec.header.time_ns > at_ns {
@@ -95,10 +86,9 @@ fn last_flush(journal: &Path, offset: u64, at_ns: u64) -> Result<(Option<(u64, u
 /// and whether the journal read ended damaged. A record written after a snapshot was
 /// finished comes after every write the snapshot may hold: only the snapshots finished
 /// by the instant count, and the journal is read from each one on, the latest first.
-fn find(journal: &Path, snaps: &[Snapshot], at_ns: u64) -> Result<(Snapshot, u64, u64, bool)> {
+fn find(dir: &Path, snaps: &[Snapshot], at_ns: u64) -> Result<(Snapshot, u64, u64, bool)> {
     for snap in snaps.iter().rev().filter(|s| s.finished_ns <= at_ns) {
-        let (flush, damaged) =
-            last_flush(journal, snap.offset, at_ns).context("read the journal")?;
+        let (flush, damaged) = last_flush(dir, snap.seq, at_ns).context("read the journal")?;
         if let Some((seq, ns)) = flush {
             if seq >= snap.upto {
                 return Ok((snap.clone(), seq, ns, damaged));
@@ -108,15 +98,15 @@ fn find(journal: &Path, snaps: &[Snapshot], at_ns: u64) -> Result<(Snapshot, u64
     bail!("no snapshot and consistent point (FLUSH) at or before that instant: it comes before the journal")
 }
 
-/// Writes to `out` the disk as it was at the last FLUSH at or before at_ns.
+/// Writes to `out` the disk as it was at the last FLUSH at or before at_ns, from the
+/// snapshots and the journal in dir.
 ///
 /// With `update`, a disk that an earlier replay left in `out`, and that nothing changed
 /// since, is brought forward with the writes in between, when it came from the same
 /// snapshot and stands at an earlier FLUSH. Otherwise the snapshot is copied.
 pub fn replay(dir: &Path, at_ns: u64, out: &Path, update: bool) -> Result<Report> {
-    let journal = journal_path(dir);
     let snaps = snapshot::list(dir).context("list the snapshots")?;
-    let (snap, flush_seq, flush_ns, damaged) = find(&journal, &snaps, at_ns)?;
+    let (snap, flush_seq, flush_ns, damaged) = find(dir, &snaps, at_ns)?;
 
     let state = if update { read_state(out) } else { None };
     // The state goes first: a replay cut short leaves a disk that claims nothing.
@@ -124,12 +114,12 @@ pub fn replay(dir: &Path, at_ns: u64, out: &Path, update: bool) -> Result<Report
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    let (from_seq, from_offset, updated) = match state {
-        Some(s) if s.snapshot == snap.seq && s.flush <= flush_seq => (s.flush, s.offset, true),
+    let (from, updated) = match state {
+        Some(s) if s.snapshot == snap.seq && s.flush <= flush_seq => (s.flush, true),
         _ => {
             snapshot::copy_sparse(&snap.path, out)
                 .with_context(|| format!("copy {}", snap.path.display()))?;
-            (snap.seq, snap.offset, false)
+            (snap.seq, false)
         }
     };
     let disk = OpenOptions::new().write(true).open(out)?;
@@ -143,30 +133,29 @@ pub fn replay(dir: &Path, at_ns: u64, out: &Path, update: bool) -> Result<Report
         bytes: 0,
         journal_damaged: damaged,
     };
-    let mut r = Reader::at(File::open(&journal)?, from_offset)?;
-    let mut flush_offset = None;
+    let mut r = JournalReader::new(dir, from).context("read the journal")?;
+    let mut reached = false;
     while let Some(rec) = r.next_record()? {
         let h = rec.header;
         if h.seq >= flush_seq {
-            flush_offset = Some(rec.at);
+            reached = true;
             break;
         }
-        if h.kind == Kind::Write && h.seq >= from_seq {
+        if h.kind == Kind::Write {
             disk.write_all_at(&rec.data, h.offset)?;
             report.writes += 1;
             report.bytes += rec.data.len() as u64;
         }
     }
     disk.sync_data()?;
-    let Some(offset) = flush_offset else {
+    if !reached {
         bail!("the journal ends before FLUSH #{flush_seq}");
-    };
+    }
     write_state(
         out,
         &State {
             snapshot: snap.seq,
             flush: flush_seq,
-            offset,
         },
     )?;
     Ok(report)
@@ -175,9 +164,11 @@ pub fn replay(dir: &Path, at_ns: u64, out: &Path, update: bool) -> Result<Report
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::journal::{Header, Writer};
+    use crate::journal::{self, Header, Writer};
 
     const DISK: usize = 64 * 1024;
+    /// Segments of a few records, so that the journal spans many of them.
+    const SEGMENT: u64 = 16 * 1024;
 
     /// A disk and its journal written the way the agent does: each write goes to the
     /// journal first, then to the disk; a FLUSH appends its marker. It keeps the disk
@@ -193,7 +184,7 @@ mod tests {
     impl Bench {
         fn new() -> Bench {
             let dir = tempfile::tempdir().unwrap();
-            let journal = Writer::open(&journal_path(dir.path())).unwrap();
+            let journal = Writer::open(dir.path(), SEGMENT).unwrap();
             Bench {
                 dir,
                 disk: vec![0; DISK],
@@ -214,7 +205,7 @@ mod tests {
                 offset: offset as u64,
                 len: len as u32,
             };
-            self.journal.append(&h, &data).unwrap();
+            self.append(&h, &data);
             self.disk[offset..offset + len].copy_from_slice(&data);
         }
 
@@ -228,16 +219,22 @@ mod tests {
                 offset: 0,
                 len: 0,
             };
-            self.journal.append(&h, &[]).unwrap();
+            self.append(&h, &[]);
             self.truths.push((self.clock, self.disk.clone()));
+        }
+
+        fn append(&mut self, h: &Header, data: &[u8]) {
+            if let Some(full) = self.journal.append(h, data).unwrap() {
+                full.close().unwrap();
+            }
         }
 
         /// A snapshot taken now, exact, finished at the clock's time.
         fn snapshot(&mut self) -> Snapshot {
             let backing = self.dir.path().join("backing.img");
             fs::write(&backing, &self.disk).unwrap();
-            let (seq, offset, clock) = (self.journal.next_seq(), self.journal.end(), self.clock);
-            snapshot::take(&backing, self.dir.path(), seq, offset, || clock, || Ok(seq)).unwrap()
+            let (seq, clock) = (self.journal.next_seq(), self.clock);
+            snapshot::take(&backing, self.dir.path(), seq, || clock, || Ok(seq)).unwrap()
         }
 
         fn out(&self) -> PathBuf {
@@ -295,7 +292,7 @@ mod tests {
         let mut rng = Lcg(7);
         b.snapshot();
         random_writes(&mut b, &mut rng, 100);
-        let (seq, offset) = (b.journal.next_seq(), b.journal.end());
+        let seq = b.journal.next_seq();
         let mut fuzzy = b.disk.clone();
         let before = b.disk.clone();
         random_writes(&mut b, &mut rng, 50);
@@ -305,15 +302,7 @@ mod tests {
         fuzzy[DISK / 2..].copy_from_slice(&before[DISK / 2..]);
         let backing = b.dir.path().join("fuzzy.img");
         fs::write(&backing, &fuzzy).unwrap();
-        snapshot::take(
-            &backing,
-            b.dir.path(),
-            seq,
-            offset,
-            || finished,
-            || Ok(upto),
-        )
-        .unwrap();
+        snapshot::take(&backing, b.dir.path(), seq, || finished, || Ok(upto)).unwrap();
         random_writes(&mut b, &mut rng, 100);
 
         for (t, truth) in &b.truths {
@@ -342,11 +331,14 @@ mod tests {
         random_writes(&mut b, &mut rng, 100);
         let snap = b.snapshot();
         random_writes(&mut b, &mut rng, 100);
-        // Garble every byte of the journal before the second snapshot.
-        let path = journal_path(b.dir.path());
-        let mut bytes = fs::read(&path).unwrap();
-        bytes[..snap.offset as usize].fill(0xff);
-        fs::write(&path, &bytes).unwrap();
+        // Remove every segment that ends before the second snapshot, as once sent away.
+        let segs = journal::segments(b.dir.path()).unwrap();
+        for pair in segs.windows(2) {
+            if pair[1].first_seq <= snap.seq {
+                fs::remove_file(&pair[0].path).unwrap();
+            }
+        }
+        assert!(journal::segments(b.dir.path()).unwrap().len() < segs.len());
 
         let (t, truth) = b.truths.last().unwrap();
         replay(b.dir.path(), t + 5, &b.out(), false).unwrap();

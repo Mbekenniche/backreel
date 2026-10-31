@@ -7,7 +7,7 @@
 //! again, in their order: the copy serves for every consistent point at or after `upto`.
 
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -17,9 +17,6 @@ use std::path::{Path, PathBuf};
 pub struct Snapshot {
     pub path: PathBuf,
     pub seq: u64,
-    /// Where the record `seq` starts in the journal: a replay from this snapshot reads
-    /// the journal from there on.
-    pub offset: u64,
     pub upto: u64,
     pub started_ns: u64,
     pub finished_ns: u64,
@@ -29,15 +26,14 @@ fn name(seq: u64, ext: &str) -> String {
     format!("snap-{seq:020}.{ext}")
 }
 
-/// Copies the disk in `backing` to `dir`. `seq` is the first write the copy may miss,
-/// and `offset` where its record starts in the journal; `upto` is called once the copy
-/// is done, makes the journal durable up to then, and returns the next sequence number.
-/// A snapshot thus never points past the durable journal.
+/// Copies the disk in `backing`, a file or a block device, to `dir`. `seq` is the first
+/// write the copy may miss; `upto` is called once the copy is done, makes the journal
+/// durable up to then, and returns the next sequence number. A snapshot thus never
+/// points past the durable journal.
 pub fn take(
     backing: &Path,
     dir: &Path,
     seq: u64,
-    offset: u64,
     now_ns: impl Fn() -> u64,
     upto: impl FnOnce() -> io::Result<u64>,
 ) -> io::Result<Snapshot> {
@@ -51,14 +47,13 @@ pub fn take(
     let snap = Snapshot {
         path,
         seq,
-        offset,
         upto,
         started_ns,
         finished_ns: now_ns(),
     };
     let meta = format!(
-        "seq={}\noffset={}\nupto={}\nstarted_ns={}\nfinished_ns={}\n",
-        snap.seq, snap.offset, snap.upto, snap.started_ns, snap.finished_ns
+        "seq={}\nupto={}\nstarted_ns={}\nfinished_ns={}\n",
+        snap.seq, snap.upto, snap.started_ns, snap.finished_ns
     );
     let meta_tmp = dir.join(name(seq, "meta.tmp"));
     fs::write(&meta_tmp, meta)?;
@@ -92,8 +87,6 @@ pub fn list(dir: &Path) -> io::Result<Vec<Snapshot>> {
             out.push(Snapshot {
                 path: dir.join(name(seq, "img")),
                 seq,
-                // Without it, a replay reads the journal from its start.
-                offset: field("offset").unwrap_or(0),
                 upto,
                 started_ns,
                 finished_ns,
@@ -104,11 +97,12 @@ pub fn list(dir: &Path) -> io::Result<Vec<Snapshot>> {
     Ok(out)
 }
 
-/// Copies a file and leaves its holes as holes: only the data is read and written. A
-/// disk file is mostly holes until the disk fills up.
+/// Copies a file or a block device, and leaves holes where the source has holes or
+/// zeros: a disk is mostly empty until it fills up.
 pub fn copy_sparse(src: &Path, dst: &Path) -> io::Result<()> {
-    let from = File::open(src)?;
-    let len = from.metadata()?.len();
+    let mut from = File::open(src)?;
+    // The size of a block device is not its length in the metadata.
+    let len = from.seek(SeekFrom::End(0))?;
     let to = OpenOptions::new()
         .write(true)
         .create(true)
@@ -126,13 +120,22 @@ pub fn copy_sparse(src: &Path, dst: &Path) -> io::Result<()> {
             p => Ok(Some(p as u64)),
         }
     };
+    // A block device does not tell where its holes are: all of it is data.
+    let holes = match seek(0, libc::SEEK_DATA) {
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => false,
+        r => r.map(|_| true)?,
+    };
     let mut buf = vec![0u8; 1 << 20];
     let mut pos = 0;
     while pos < len {
-        let Some(data) = seek(pos, libc::SEEK_DATA)? else {
-            break;
+        let (data, hole) = if holes {
+            let Some(data) = seek(pos, libc::SEEK_DATA)? else {
+                break;
+            };
+            (data, seek(data, libc::SEEK_HOLE)?.unwrap_or(len).min(len))
+        } else {
+            (pos, len)
         };
-        let hole = seek(data, libc::SEEK_HOLE)?.unwrap_or(len).min(len);
         let mut at = data;
         while at < hole {
             let want = (hole - at).min(buf.len() as u64) as usize;
@@ -140,7 +143,9 @@ pub fn copy_sparse(src: &Path, dst: &Path) -> io::Result<()> {
             if n == 0 {
                 break;
             }
-            to.write_all_at(&buf[..n], at)?;
+            if buf[..n].iter().any(|&b| b != 0) {
+                to.write_all_at(&buf[..n], at)?;
+            }
             at += n as u64;
         }
         pos = hole;
@@ -157,8 +162,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let disk = dir.path().join("disk.img");
         fs::write(&disk, vec![3u8; 8192]).unwrap();
-        let a = take(&disk, dir.path(), 1, 0, || 10, || Ok(1)).unwrap();
-        let b = take(&disk, dir.path(), 40, 4096, || 20, || Ok(55)).unwrap();
+        let a = take(&disk, dir.path(), 1, || 10, || Ok(1)).unwrap();
+        let b = take(&disk, dir.path(), 40, || 20, || Ok(55)).unwrap();
         assert_eq!(fs::read(&a.path).unwrap(), vec![3u8; 8192]);
         assert_eq!(list(dir.path()).unwrap(), vec![a, b]);
     }

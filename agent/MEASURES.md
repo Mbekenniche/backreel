@@ -82,6 +82,26 @@ alone. The native and plain disks also moved between the two full runs (5,087 â†
    the page cache right away, in the thread that submits it, so the copy still runs in the queue's
    thread.
 
+### Since: the journal in segments
+
+The journal was then cut into segments of 4 MiB. The FLUSH now syncs the open segment, and any full
+segment not closed yet. Three builds of the agent were measured on the journal disk, alternated in one
+session, one round each, twice:
+
+- before segments;
+- with segments, syncing one file after the other;
+- with segments, syncing all files at once.
+
+| Journal disk | Before segments | Segments, syncs in turn | Segments, syncs at once |
+|---|---:|---:|---:|
+| pgbench, transactions per second | 1,882 / 1,949 | 1,952 / 1,737 | 1,925 / 1,478 |
+| pgbench latency p99 | 6.2 / 5.5 ms | 5.2 / 7.7 ms | 5.4 / 11.0 ms |
+| 4 KiB random writes per second | 30,432 / 33,716 | 55,142 / 56,729 | 57,262 / 54,773 |
+
+The machine slowed down during the second round, in the order the builds ran. The first round shows
+no cost from segments, and the measures cannot tell the two ways of syncing apart: the agent syncs
+all the files at once, which can only shorten a FLUSH. Random writes go up by about 70%.
+
 ## Journal size
 
 | | |

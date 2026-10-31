@@ -70,6 +70,11 @@ print(f'{w["iops"]:.0f} {w["bw"] / 1024:.1f} {us(p, "50.000000"):.0f} {us(p, "99
 EOF
 }
 
+# The size of the journal, all its segments.
+journal_bytes() {
+  sudo find "$WORK/journal" -name 'seg-*' -printf '%s\n' | awk '{n += $1} END {print n + 0}'
+}
+
 # The agent's CPU time so far, in seconds.
 cpu() {
   awk -v hz="$(getconf CLK_TCK)" '{print ($14 + $15) / hz}' "/proc/$AGENT_PID/stat"
@@ -122,7 +127,7 @@ for round in $(seq "$ROUNDS"); do
     if [ "$config" != native ]; then
       DEVICE_0=$(awk '{print $7 * 512}' "/sys/block/${DEV#/dev/}/stat")
       CPU_0=$(cpu)
-      [ "$config" = journal ] && JOURNAL_0=$(sudo stat -c %s "$WORK/journal/journal.bin")
+      [ "$config" = journal ] && JOURNAL_0=$(journal_bytes)
     fi
     sudo -u postgres "$PG/pgbench" -c 4 -j 2 -T "$DURATION" -l --log-prefix="$LOGS/tx" -p $PORT postgres \
       >"$WORK/pgbench-$round-$config.log" 2>&1
@@ -130,7 +135,7 @@ for round in $(seq "$ROUNDS"); do
     if [ "$config" != native ]; then
       DEVICE=$(($(awk '{print $7 * 512}' "/sys/block/${DEV#/dev/}/stat") - DEVICE_0))
       CPU=$(python3 -c "print(round($(cpu) - $CPU_0, 2))")
-      [ "$config" = journal ] && JOURNAL=$(($(sudo stat -c %s "$WORK/journal/journal.bin") - JOURNAL_0))
+      [ "$config" = journal ] && JOURNAL=$(($(journal_bytes) - JOURNAL_0))
     fi
     TPS=$(grep -oP '^tps = \K[0-9.]+' "$WORK/pgbench-$round-$config.log")
     TX=$(grep -oP 'actually processed: \K[0-9]+' "$WORK/pgbench-$round-$config.log")
