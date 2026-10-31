@@ -40,7 +40,7 @@ func newRootCmd() *cobra.Command {
 	f.StringVar(&g.endpoint, "s3-endpoint", "", "S3 endpoint URL (default $AWS_ENDPOINT_URL_S3, $AWS_ENDPOINT_URL, or AWS)")
 	f.StringVar(&g.identity, "age-identity", os.Getenv("BACKREEL_AGE_IDENTITY"),
 		"private key file that decrypts the Secrets (default $BACKREEL_AGE_IDENTITY)")
-	root.AddCommand(newRecordCmd(g), newHistoryCmd(g), newAtCmd(g), newDiffCmd(g), newRestoreCmd(g), newKeygenCmd())
+	root.AddCommand(newRecordCmd(g), newHistoryCmd(g), newAtCmd(g), newDiffCmd(g), newRestoreCmd(g), newRestoreVolumeCmd(), newKeygenCmd())
 	return root
 }
 

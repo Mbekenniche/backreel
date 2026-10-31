@@ -35,7 +35,9 @@ const (
 )
 
 // restoreContext returns the context that tells the node to restore the volume, when the
-// claim has the annotation and the volume is made from a snapshot.
+// claim has the annotation and the volume is made from a snapshot. The instant must be
+// one the keyframe restores: refused here, the claim says why; on the node, it would
+// only fail its pod, again and again.
 func (d *Driver) restoreContext(ctx context.Context, req *csi.CreateVolumeRequest, namespace, name string) (map[string]string, error) {
 	snap := req.GetVolumeContentSource().GetSnapshot()
 	if snap == nil || d.kube == nil || name == "" {
@@ -53,10 +55,40 @@ func (d *Driver) restoreContext(ctx context.Context, req *csi.CreateVolumeReques
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "annotation %s: %v", restoreAtKey, err)
 	}
+	src := pvc.Spec.DataSource
+	if src == nil || src.Kind != "VolumeSnapshot" {
+		return nil, status.Errorf(codes.InvalidArgument, "claim %s/%s: %s needs a VolumeSnapshot as data source", namespace, name, restoreAtKey)
+	}
+	vs, err := d.dyn.Resource(volumeSnapshots).Namespace(namespace).Get(ctx, src.Name, metav1.GetOptions{})
+	if err != nil {
+		return nil, status.Errorf(codes.Unavailable, "read the VolumeSnapshot %s/%s: %v", namespace, src.Name, err)
+	}
+	earliest, err := time.Parse(time.RFC3339Nano, vs.GetAnnotations()[earliestKey])
+	if err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"VolumeSnapshot %s/%s is not a keyframe: it restores no instant (taken of a volume no pod used?)", namespace, src.Name)
+	}
+	if err := restores(earliest, t, time.Now()); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "VolumeSnapshot %s/%s %v", namespace, src.Name, err)
+	}
 	return map[string]string{
 		restoreAtKey:   t.UTC().Format(time.RFC3339Nano),
 		restoreFromKey: snap.GetSnapshotId(),
 	}, nil
+}
+
+// restores tells why a keyframe that restores from earliest on cannot restore the
+// instant t, if it cannot. The journal may still hold no consistent point between
+// earliest and t: the node tells.
+func restores(earliest, t, now time.Time) error {
+	switch {
+	case t.After(now):
+		return fmt.Errorf("cannot restore %s: that is in the future", t.UTC().Format(time.RFC3339Nano))
+	case t.Before(earliest):
+		return fmt.Errorf("restores from %s on, not at %s: make the claim from an earlier one",
+			earliest.UTC().Format(time.RFC3339Nano), t.UTC().Format(time.RFC3339Nano))
+	}
+	return nil
 }
 
 func (p paths) restored() string { return filepath.Join(p.state, "restored.json") }

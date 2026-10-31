@@ -19,6 +19,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // A keyframe is a snapshot of the wrapped driver that the replay of a volume starts from.
@@ -37,7 +39,21 @@ type keyframe struct {
 	Lo       uint64    `json:"lo"`
 	Upto     uint64    `json:"upto"`
 	Created  time.Time `json:"created"`
+	// Earliest is taken before Upto: a record from Upto on is stamped after it, so the
+	// keyframe restores no instant before it.
+	Earliest time.Time `json:"earliest"`
 }
+
+const (
+	// earliestKey is the annotation of a VolumeSnapshot that is a keyframe: the earliest
+	// instant a claim made from it can restore its volume at.
+	earliestKey = "backreel.dev/earliest-instant"
+	// The metadata the snapshotter adds to the parameters, with --extra-create-metadata.
+	snapshotNameKey      = "csi.storage.k8s.io/volumesnapshot/name"
+	snapshotNamespaceKey = "csi.storage.k8s.io/volumesnapshot/namespace"
+)
+
+var volumeSnapshots = schema.GroupVersionResource{Group: "snapshot.storage.k8s.io", Version: "v1", Resource: "volumesnapshots"}
 
 // position is how far the disk of a volume is durable, as its agent tells it.
 type position struct {
@@ -147,12 +163,13 @@ func (d *Driver) endKeyframe(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "keyframe not begun: "+err.Error(), http.StatusConflict)
 		return
 	}
+	earliest := time.Now().UTC()
 	pos, err := d.position(volume)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	k.Snapshot, k.Created, k.Upto = cut.Snapshot, cut.Created, pos.Next
+	k.Snapshot, k.Created, k.Upto, k.Earliest = cut.Snapshot, cut.Created, pos.Next, earliest
 	if err := saveJSON(done, k); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -163,10 +180,12 @@ func (d *Driver) endKeyframe(w http.ResponseWriter, r *http.Request) {
 }
 
 // CreateSnapshot has the wrapped driver snapshot its block device. When the volume is
-// attached, the node that serves it notes the snapshot as a keyframe; a volume attached
-// nowhere is not written to, and its snapshot is not a keyframe.
+// attached, the node that serves it notes the snapshot as a keyframe, and its
+// VolumeSnapshot gets the earliest instant it restores at; a volume attached nowhere is
+// not written to, and its snapshot is not a keyframe.
 func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
 	volume, name := req.GetSourceVolumeId(), req.GetName()
+	md := metadata(req.GetParameters())
 	node := ""
 	if d.kube != nil {
 		var err error
@@ -188,31 +207,64 @@ func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequ
 	}
 	s := resp.GetSnapshot()
 	cut := keyframe{Snapshot: s.GetSnapshotId(), Created: s.GetCreationTime().AsTime()}
-	if _, err := callNode(ctx, base+"end", cut); err != nil {
+	k, err := callNode(ctx, base+"end", cut)
+	if err != nil {
 		// The CO calls again, the wrapped driver answers with the same snapshot.
 		return nil, status.Errorf(codes.Unavailable, "end the keyframe of %s: %v", volume, err)
 	}
+	vsNamespace, vsName := md[snapshotNamespaceKey], md[snapshotNameKey]
+	switch {
+	case vsName == "":
+		slog.Warn("keyframe of no known VolumeSnapshot: start the snapshotter with --extra-create-metadata",
+			"volume", volume, "name", name)
+	case k.Earliest.IsZero():
+		slog.Warn("keyframe noted by an older node plugin, without its earliest instant", "volume", volume, "name", name)
+	default:
+		if err := d.annotateKeyframe(ctx, vsNamespace, vsName, k); err != nil {
+			return nil, status.Errorf(codes.Unavailable, "note the keyframe on VolumeSnapshot %s/%s: %v", vsNamespace, vsName, err)
+		}
+	}
 	return resp, nil
+}
+
+// annotateKeyframe notes on a VolumeSnapshot the earliest instant its keyframe restores.
+func (d *Driver) annotateKeyframe(ctx context.Context, namespace, name string, k keyframe) error {
+	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": map[string]string{
+		earliestKey: k.Earliest.UTC().Format(time.RFC3339Nano),
+	}}})
+	if err != nil {
+		return err
+	}
+	_, err = d.dyn.Resource(volumeSnapshots).Namespace(namespace).Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
+	return err
 }
 
 // pluginOf returns the address of the control endpoint of the node plugin that serves
 // the volume, or "" when the volume is attached nowhere.
 func (d *Driver) pluginOf(ctx context.Context, volume string) (string, error) {
+	// The persistent volume first: an attachment may outlive its own.
+	pvs, err := d.kube.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return "", err
+	}
+	pv := ""
+	for _, p := range pvs.Items {
+		if c := p.Spec.CSI; c != nil && c.Driver == d.cfg.Name && c.VolumeHandle == volume {
+			pv = p.Name
+			break
+		}
+	}
+	if pv == "" {
+		return "", nil
+	}
 	vas, err := d.kube.StorageV1().VolumeAttachments().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return "", err
 	}
 	node := ""
 	for _, va := range vas.Items {
-		pv := va.Spec.Source.PersistentVolumeName
-		if va.Spec.Attacher != d.cfg.Name || !va.Status.Attached || pv == nil {
-			continue
-		}
-		p, err := d.kube.CoreV1().PersistentVolumes().Get(ctx, *pv, metav1.GetOptions{})
-		if err != nil {
-			return "", err
-		}
-		if p.Spec.CSI != nil && p.Spec.CSI.VolumeHandle == volume {
+		src := va.Spec.Source.PersistentVolumeName
+		if va.Spec.Attacher == d.cfg.Name && va.Status.Attached && src != nil && *src == pv {
 			node = va.Spec.NodeName
 			break
 		}

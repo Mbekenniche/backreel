@@ -25,6 +25,7 @@ bin/backreel history deploy/api -n prod
 bin/backreel at 14:32:07 -n prod
 bin/backreel diff 14:30:00 14:32:07 -n prod
 bin/backreel restore -n prod --at 10s --context my-dev-cluster   # plan and dry run; --apply writes
+bin/backreel restore-volume data -n prod --at 14:32:07 --context my-dev-cluster   # CSI driver: a new claim, data left as is
 ```
 
 Secrets are encrypted with [age](https://age-encryption.org) before they are written, and are not
@@ -74,6 +75,9 @@ Object Lock and a default retention, so that deleting the cluster, or the histor
 - [x] A volume restored as it was at any instant, from a claim made from a keyframe with the annotation
       `backreel.dev/restore-at`. Twelve instants drawn at random under pgbench: every acknowledged row
       there, none written after, every database sound
+- [x] `backreel restore-volume CLAIM --at T`: the latest keyframe that restores T is picked, and the new
+      claim made from it. An instant no keyframe restores is refused, by the command and, for a claim
+      made by hand, when its volume is created
 - [ ] The demo on a real cloud cluster
 
 ## License

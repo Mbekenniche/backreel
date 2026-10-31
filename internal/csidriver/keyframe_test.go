@@ -89,9 +89,13 @@ func TestKeyframeKeepsTheFirstLo(t *testing.T) {
 		t.Errorf("lo of a begin called again %d, want the first, 100", k.Lo)
 	}
 	created := time.Date(2026, 10, 31, 22, 0, 0, 0, time.UTC)
+	before := time.Now()
 	code, k := post(t, srv, base+"end", `{"snapshot":"snap-a","created":"2026-10-31T22:00:00Z"}`)
 	if code != http.StatusOK || k.Lo != 100 || k.Upto != 170 || k.Snapshot != "snap-a" || !k.Created.Equal(created) {
 		t.Errorf("end: %d %+v, want lo 100, upto 170, snap-a", code, k)
+	}
+	if k.Earliest.Before(before) || k.Earliest.After(time.Now()) {
+		t.Errorf("earliest instant %v, want one taken by end", k.Earliest)
 	}
 	pos.Store(&position{Durable: 200, Next: 220})
 	if _, again := post(t, srv, base+"end", `{"snapshot":"snap-a"}`); again != k {

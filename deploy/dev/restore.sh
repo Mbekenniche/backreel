@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # Restores a volume at instants drawn at random and checks each restore against a witness.
 # PostgreSQL runs on a backreel volume under pgbench, with a witness table that gets a row
-# every 100 ms, its acknowledgement time noted once its commit came back. A VolumeSnapshot
-# taken under load is the keyframe. The volume is then unstaged, which ends its journal
-# past every instant. For each instant T after the keyframe, a claim made from the
-# snapshot with restore-at T, and PostgreSQL started on it: every row acknowledged before
-# T must be there, none written after T, and pg_amcheck must find the database sound.
-# Runs on the node: restore.sh [seconds of load] [instants]
+# every 100 ms, its acknowledgement time noted once its commit came back. Two
+# VolumeSnapshots taken under load, at 1/4 and 1/2 of it, are keyframes. The volume is then
+# unstaged, which ends its journal past every instant. An instant before the first keyframe
+# must be refused, by backreel restore-volume and, for a claim made by hand, when its
+# volume is created. For each instant T after the first keyframe, backreel restore-volume
+# makes the claim, from the latest keyframe that restores T, and PostgreSQL starts on it:
+# every row acknowledged before T must be there, none written after T, and pg_amcheck must
+# find the database sound.
+# Runs on the node, with the backreel command of build-csi.sh: restore.sh [seconds of load] [instants]
 set -euo pipefail
 export KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}
+BACKREEL=${BACKREEL:-$HOME/bin/backreel}
 NS=backreel-restore
 LOAD=${1:-60}
 INSTANTS=${2:-5}
@@ -53,6 +57,27 @@ EOF
 
 sql() { kubectl -n "$NS" exec "$1" -- psql -U postgres -h 127.0.0.1 -qAtc "$2"; }
 
+# Takes the VolumeSnapshot $1 of the claim data and, once it is ready, prints the earliest
+# instant it restores, in seconds.
+keyframe() {
+  kubectl -n "$NS" apply -f - >/dev/null <<EOF
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata: {name: $1}
+spec:
+  volumeSnapshotClassName: backreel
+  source: {persistentVolumeClaimName: data}
+EOF
+  kubectl -n "$NS" wait "volumesnapshot/$1" --for=jsonpath='{.status.readyToUse}'=true --timeout=120s >/dev/null || return
+  local earliest
+  earliest=$(kubectl -n "$NS" get volumesnapshot "$1" -o jsonpath='{.metadata.annotations.backreel\.dev/earliest-instant}')
+  [ -n "$earliest" ] || { echo "$1 is not a keyframe" >&2; return 1; }
+  date +%s.%N -d "$earliest"
+}
+
+# An instant in seconds, as RFC 3339.
+rfc3339() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%S.%6NZ; }
+
 kubectl create namespace "$NS" >/dev/null
 { claim data "" ""; echo ---; pod pg data; } | kubectl -n "$NS" apply -f - >/dev/null
 kubectl -n "$NS" wait pod/pg --for=condition=Ready --timeout=300s >/dev/null
@@ -73,17 +98,11 @@ kubectl -n "$NS" exec pg -- bash -c "end=\$((SECONDS + $LOAD)); n=0
 witness=$!
 
 sleep $((LOAD / 4))
-kubectl -n "$NS" apply -f - >/dev/null <<EOF
-apiVersion: snapshot.storage.k8s.io/v1
-kind: VolumeSnapshot
-metadata: {name: keyframe}
-spec:
-  volumeSnapshotClassName: backreel
-  source: {persistentVolumeClaimName: data}
-EOF
-kubectl -n "$NS" wait volumesnapshot/keyframe --for=jsonpath='{.status.readyToUse}'=true --timeout=120s >/dev/null
-from=$(date +%s.%N)
-echo "$(date -u +%T) keyframe ready"
+first=$(keyframe kf-1)
+echo "$(date -u +%T) keyframe kf-1 ready, restores from $(rfc3339 "$first")"
+sleep $((LOAD / 4))
+second=$(keyframe kf-2)
+echo "$(date -u +%T) keyframe kf-2 ready, restores from $(rfc3339 "$second")"
 wait "$bench"
 wait "$witness"
 until=$(date +%s.%N)
@@ -92,13 +111,45 @@ grep -E "^(tps|number of failed)" "$work/pgbench" || true
 kubectl -n "$NS" delete pod pg --wait=true >/dev/null
 
 failed=0
+early=$(rfc3339 "$(awk -v a="$first" 'BEGIN { printf "%.6f", a - 2 }')")
+if "$BACKREEL" restore-volume data -n "$NS" --at "$early" --kubeconfig "$KUBECONFIG" >"$work/cli" 2>&1; then
+  echo "before the first keyframe, the command: not refused"
+  failed=$((failed + 1))
+else
+  echo "before the first keyframe, the command: $(tail -1 "$work/cli")"
+fi
+{ claim early "backreel.dev/restore-at: \"$early\"" \
+    "dataSource: {apiGroup: snapshot.storage.k8s.io, kind: VolumeSnapshot, name: kf-1}"
+  echo ---; pod pg-early early; } | kubectl -n "$NS" apply -f - >/dev/null
+why=
+for _ in $(seq 60); do
+  why=$(kubectl -n "$NS" get events -o jsonpath='{.items[0].message}' \
+    --field-selector involvedObject.name=early,reason=ProvisioningFailed)
+  [ -n "$why" ] && break
+  sleep 1
+done
+if grep -q "restores from" <<<"$why"; then
+  echo "before the first keyframe, a claim made by hand: refused at creation: ${why##*desc = }"
+else
+  echo "before the first keyframe, a claim made by hand: not refused at creation (${why:-no event})"
+  failed=$((failed + 1))
+fi
+kubectl -n "$NS" delete pod pg-early --wait=true >/dev/null
+kubectl -n "$NS" delete pvc early --wait=true >/dev/null
+
 for i in $(seq 1 "$INSTANTS"); do
-  t=$(awk -v a="$from" -v b="$until" -v s="$RANDOM$i" 'BEGIN { srand(s); printf "%.6f", a + 1 + rand() * (b - a - 2) }')
-  at=$(date -u -d "@$t" +%Y-%m-%dT%H:%M:%S.%6NZ)
+  t=$(awk -v a="$first" -v b="$until" -v s="$RANDOM$i" 'BEGIN { srand(s); printf "%.6f", a + 1 + rand() * (b - a - 2) }')
+  at=$(rfc3339 "$t")
+  want=kf-1
+  awk -v t="$t" -v b="$second" 'BEGIN { exit !(t >= b) }' && want=kf-2
   started=$(date +%s.%N)
-  { claim "at-$i" "backreel.dev/restore-at: \"$at\"" \
-      "dataSource: {apiGroup: snapshot.storage.k8s.io, kind: VolumeSnapshot, name: keyframe}"
-    echo ---; pod "pg-$i" "at-$i"; } | kubectl -n "$NS" apply -f - >/dev/null
+  if ! "$BACKREEL" restore-volume data -n "$NS" --at "$at" --name "at-$i" --kubeconfig "$KUBECONFIG" --apply >"$work/cli" 2>&1; then
+    echo "#$i at $at: restore-volume failed: $(tail -1 "$work/cli")"
+    failed=$((failed + 1))
+    continue
+  fi
+  chose=$(sed -n 's/^Keyframe: VolumeSnapshot \([^,]*\),.*/\1/p' "$work/cli")
+  pod "pg-$i" "at-$i" | kubectl -n "$NS" apply -f - >/dev/null
   if ! kubectl -n "$NS" wait "pod/pg-$i" --for=condition=Ready --timeout=300s >/dev/null; then
     echo "#$i at $at: PostgreSQL did not start"
     failed=$((failed + 1))
@@ -113,9 +164,9 @@ for i in $(seq 1 "$INSTANTS"); do
   sound=no
   kubectl -n "$NS" exec "pg-$i" -- pg_amcheck -U postgres -h 127.0.0.1 --install-missing --heapallindexed postgres \
     >/dev/null 2>&1 && sound=yes
-  echo "#$i at $at: ready in $took s; acknowledged before: $(tr , '\n' <<<"$acked" | grep -c .), missing $missing;" \
-    "written after: $after; last row $lag s before; amcheck sound: $sound"
-  [ "$missing" -eq 0 ] && [ "$after" -eq 0 ] && [ "$sound" = yes ] || failed=$((failed + 1))
+  echo "#$i at $at: from $chose (want $want), ready in $took s; acknowledged before: $(tr , '\n' <<<"$acked" | grep -c .)," \
+    "missing $missing; written after: $after; last row $lag s before; amcheck sound: $sound"
+  [ "$chose" = "$want" ] && [ "$missing" -eq 0 ] && [ "$after" -eq 0 ] && [ "$sound" = yes ] || failed=$((failed + 1))
   kubectl -n "$NS" delete pod "pg-$i" --wait=true >/dev/null
   kubectl -n "$NS" delete pvc "at-$i" --wait=true >/dev/null
 done

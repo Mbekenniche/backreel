@@ -11,14 +11,16 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // wrapped is a wrapped driver that notes what it is asked.
 type wrapped struct {
 	csi.UnimplementedIdentityServer
 	csi.UnimplementedControllerServer
-	created   *csi.CreateVolumeRequest
-	validated *csi.ValidateVolumeCapabilitiesRequest
+	created     *csi.CreateVolumeRequest
+	validated   *csi.ValidateVolumeCapabilitiesRequest
+	snapshotted *csi.CreateSnapshotRequest
 }
 
 func (w *wrapped) GetPluginCapabilities(context.Context, *csi.GetPluginCapabilitiesRequest) (*csi.GetPluginCapabilitiesResponse, error) {
@@ -60,6 +62,13 @@ func (w *wrapped) ValidateVolumeCapabilities(_ context.Context, req *csi.Validat
 	return &csi.ValidateVolumeCapabilitiesResponse{
 		Confirmed: &csi.ValidateVolumeCapabilitiesResponse_Confirmed{VolumeCapabilities: req.GetVolumeCapabilities()},
 	}, nil
+}
+
+func (w *wrapped) CreateSnapshot(_ context.Context, req *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
+	w.snapshotted = req
+	return &csi.CreateSnapshotResponse{Snapshot: &csi.Snapshot{
+		SnapshotId: "snap-1", SourceVolumeId: req.GetSourceVolumeId(), CreationTime: timestamppb.Now(), ReadyToUse: true,
+	}}, nil
 }
 
 // relay returns a driver in front of w.

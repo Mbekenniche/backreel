@@ -58,6 +58,22 @@ metadata:
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: backreel-csi-plugins}
 subjects: [{kind: ServiceAccount, name: backreel-csi, namespace: kube-system}]
 ---
+# The controller notes on each VolumeSnapshot of a volume in use the earliest instant it
+# restores, and reads it back when a claim made from it asks for an instant.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: backreel-csi-keyframes
+rules:
+  - {apiGroups: [snapshot.storage.k8s.io], resources: [volumesnapshots], verbs: [get, patch]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: backreel-csi-keyframes
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: backreel-csi-keyframes}
+subjects: [{kind: ServiceAccount, name: backreel-csi, namespace: kube-system}]
+---
 # Only the controller reaches the control endpoint of the node plugins: what it notes
 # there tells a restore where to start.
 apiVersion: networking.k8s.io/v1
@@ -106,7 +122,8 @@ spec:
           volumeMounts: [{name: socket-dir, mountPath: /csi}]
         - name: csi-snapshotter
           image: registry.k8s.io/sig-storage/csi-snapshotter:v8.7.0
-          args: [--csi-address=/csi/csi.sock, --v=2]
+          # The VolumeSnapshot's name reaches CreateSnapshot, which notes the keyframe on it.
+          args: [--csi-address=/csi/csi.sock, --extra-create-metadata, --v=2]
           volumeMounts: [{name: socket-dir, mountPath: /csi}]
       volumes:
         - {name: socket-dir, emptyDir: {}}

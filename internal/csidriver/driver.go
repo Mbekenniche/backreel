@@ -22,6 +22,7 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/mount-utils"
@@ -75,8 +76,10 @@ type Driver struct {
 	node       csi.NodeClient
 	mounter    *mount.SafeFormatAndMount
 	bucket     *remote.Bucket
-	// kube reaches the cluster, for the controller to find the node of a volume.
-	kube *kubernetes.Clientset
+	// kube and dyn reach the cluster, for the controller to find the node of a volume
+	// and its VolumeSnapshots.
+	kube kubernetes.Interface
+	dyn  dynamic.Interface
 
 	mu     sync.Mutex
 	locks  map[string]*sync.Mutex
@@ -95,6 +98,9 @@ func New(cfg Config) (*Driver, error) {
 		rc, err := rest.InClusterConfig()
 		if err == nil {
 			d.kube, err = kubernetes.NewForConfig(rc)
+		}
+		if err == nil {
+			d.dyn, err = dynamic.NewForConfig(rc)
 		}
 		if err != nil {
 			conn.Close()

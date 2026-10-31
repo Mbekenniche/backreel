@@ -77,6 +77,19 @@ func (d *Driver) ControllerGetCapabilities(ctx context.Context, req *csi.Control
 	return &csi.ControllerGetCapabilitiesResponse{Capabilities: caps}, nil
 }
 
+// metadata takes out of the parameters what the sidecars add to them: it is for this
+// driver, not the wrapped one.
+func metadata(params map[string]string) map[string]string {
+	md := map[string]string{}
+	for k, v := range params {
+		if strings.HasPrefix(k, "csi.storage.k8s.io/") {
+			md[k] = v
+			delete(params, k)
+		}
+	}
+	return md
+}
+
 // CreateVolume has the wrapped driver create a block volume. Its journal is made on the
 // node, when the volume is first staged; so is its restore, when its claim asks for one.
 func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
@@ -85,15 +98,8 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 		return nil, err
 	}
 	req.VolumeCapabilities = caps
-	params := req.GetParameters()
-	pvcNamespace, pvcName := params[pvcNamespaceKey], params[pvcNameKey]
-	// The metadata of the provisioner is for this driver, not the wrapped one.
-	for k := range params {
-		if strings.HasPrefix(k, "csi.storage.k8s.io/") {
-			delete(params, k)
-		}
-	}
-	restore, err := d.restoreContext(ctx, req, pvcNamespace, pvcName)
+	md := metadata(req.GetParameters())
+	restore, err := d.restoreContext(ctx, req, md[pvcNamespaceKey], md[pvcNameKey])
 	if err != nil {
 		return nil, err
 	}
