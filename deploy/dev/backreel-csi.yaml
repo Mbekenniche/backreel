@@ -1,0 +1,155 @@
+# The backreel CSI driver on the dev cluster, wrapping the hostpath driver: a controller
+# that relays to it, and a node plugin that serves each volume through a journaled ublk
+# disk. The image comes from build-csi.sh. The RBAC rules of the sidecars are those that
+# install-csi.sh installed with the hostpath driver; the sidecars run without leader
+# election, one replica each.
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: csi.backreel.dev
+spec:
+  # As the wrapped driver: its attachments go through this one.
+  attachRequired: true
+  podInfoOnMount: false
+  fsGroupPolicy: File
+  volumeLifecycleModes: [Persistent]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: backreel-csi
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: backreel-csi-provisioner
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: external-provisioner-runner}
+subjects: [{kind: ServiceAccount, name: backreel-csi, namespace: kube-system}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: backreel-csi-attacher
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: external-attacher-runner}
+subjects: [{kind: ServiceAccount, name: backreel-csi, namespace: kube-system}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: backreel-csi-snapshotter
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: external-snapshotter-runner}
+subjects: [{kind: ServiceAccount, name: backreel-csi, namespace: kube-system}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backreel-csi-controller
+  namespace: kube-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: backreel-csi-controller}
+  template:
+    metadata:
+      labels: {app: backreel-csi-controller}
+    spec:
+      serviceAccountName: backreel-csi
+      containers:
+        - name: backreel-csi
+          image: backreel-csi:dev
+          imagePullPolicy: Never
+          args: [--endpoint=unix:///csi/csi.sock, --wrapped-endpoint=unix:///wrapped/csi.sock]
+          volumeMounts:
+            - {name: socket-dir, mountPath: /csi}
+            - {name: wrapped-socket-dir, mountPath: /wrapped}
+        - name: csi-provisioner
+          image: registry.k8s.io/sig-storage/csi-provisioner:v6.4.0
+          args: [--csi-address=/csi/csi.sock, --feature-gates=Topology=true, --v=2]
+          volumeMounts: [{name: socket-dir, mountPath: /csi}]
+        - name: csi-attacher
+          image: registry.k8s.io/sig-storage/csi-attacher:v4.13.0
+          args: [--csi-address=/csi/csi.sock, --v=2]
+          volumeMounts: [{name: socket-dir, mountPath: /csi}]
+        - name: csi-snapshotter
+          image: registry.k8s.io/sig-storage/csi-snapshotter:v8.7.0
+          args: [--csi-address=/csi/csi.sock, --v=2]
+          volumeMounts: [{name: socket-dir, mountPath: /csi}]
+      volumes:
+        - {name: socket-dir, emptyDir: {}}
+        # The controller of the wrapped driver answers on the node it runs on.
+        - name: wrapped-socket-dir
+          hostPath: {path: /var/lib/kubelet/plugins/csi-hostpath, type: Directory}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: backreel-csi-node
+  namespace: kube-system
+spec:
+  selector:
+    matchLabels: {app: backreel-csi-node}
+  template:
+    metadata:
+      labels: {app: backreel-csi-node}
+    spec:
+      serviceAccountName: backreel-csi
+      containers:
+        # Its agents run in its container and die with it; the next one takes their disks
+        # over. It runs as PID 1, so that they are killed, not stopped: stopped, an agent
+        # would remove its disk.
+        - name: backreel-csi
+          image: backreel-csi:dev
+          imagePullPolicy: Never
+          args: [--node, --endpoint=unix:///csi/csi.sock, --wrapped-endpoint=unix:///wrapped/csi.sock]
+          securityContext: {privileged: true}
+          volumeMounts:
+            - {name: socket-dir, mountPath: /csi}
+            - {name: wrapped-socket-dir, mountPath: /wrapped}
+            # Where the wrapped driver publishes its block devices, and where the
+            # volumes are staged.
+            - {name: plugins-dir, mountPath: /var/lib/kubelet/plugins, mountPropagation: Bidirectional}
+            - {name: pods-dir, mountPath: /var/lib/kubelet/pods, mountPropagation: Bidirectional}
+            - {name: state-dir, mountPath: /var/lib/backreel}
+            # The ublk disks appear in the /dev of the node.
+            - {name: dev-dir, mountPath: /dev}
+        - name: node-driver-registrar
+          image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.0
+          args:
+            - --csi-address=/csi/csi.sock
+            - --kubelet-registration-path=/var/lib/kubelet/plugins/csi.backreel.dev/csi.sock
+          volumeMounts:
+            - {name: socket-dir, mountPath: /csi}
+            - {name: registration-dir, mountPath: /registration}
+      volumes:
+        - name: socket-dir
+          hostPath: {path: /var/lib/kubelet/plugins/csi.backreel.dev, type: DirectoryOrCreate}
+        - name: wrapped-socket-dir
+          hostPath: {path: /var/lib/kubelet/plugins/csi-hostpath, type: Directory}
+        - name: plugins-dir
+          hostPath: {path: /var/lib/kubelet/plugins, type: Directory}
+        - name: pods-dir
+          hostPath: {path: /var/lib/kubelet/pods, type: Directory}
+        - name: state-dir
+          hostPath: {path: /var/lib/backreel, type: DirectoryOrCreate}
+        - name: dev-dir
+          hostPath: {path: /dev, type: Directory}
+        - name: registration-dir
+          hostPath: {path: /var/lib/kubelet/plugins_registry, type: Directory}
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: backreel
+provisioner: csi.backreel.dev
+reclaimPolicy: Delete
+# Binds once a pod is scheduled: the volume is where its node is.
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: false
+---
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: backreel
+driver: csi.backreel.dev
+deletionPolicy: Delete

@@ -31,7 +31,7 @@ mod agent {
     use std::fs::{File, OpenOptions};
     use std::io::{self, Seek, SeekFrom};
     use std::os::unix::io::AsRawFd;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -77,6 +77,9 @@ mod agent {
         /// Queue depth: requests in flight at once.
         #[arg(long, default_value_t = 64)]
         depth: u16,
+        /// File written with the id of the ublk device once the disk is served.
+        #[arg(long)]
+        ready_file: Option<PathBuf>,
     }
 
     /// What the queue thread, the segment thread and the snapshot thread share.
@@ -155,6 +158,14 @@ mod agent {
             }
         }
         Ok(())
+    }
+
+    /// Writes the id of the disk to `path`, whole or not at all: whoever waits for the
+    /// disk reads it there once it is served.
+    fn write_ready(path: &Path, id: u32) -> io::Result<()> {
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, format!("{id}\n"))?;
+        std::fs::rename(&tmp, path)
     }
 
     /// Decodes the octal escapes of /proc/self/mountinfo, such as \040 for a space.
@@ -377,10 +388,18 @@ mod agent {
             written: Arc::new(Event::new()),
             journaled: !args.no_journal,
         };
+        let ready_file = args.ready_file.clone();
         ctrl.run_target(
             init,
             move |qid, dev: &_| queue(qid, dev, ctx.clone()),
-            |c: &UblkCtrl| c.dump(),
+            move |c: &UblkCtrl| {
+                c.dump();
+                if let Some(path) = &ready_file {
+                    if let Err(e) = write_ready(path, c.dev_info().dev_id) {
+                        log::error!("write {}: {e}", path.display());
+                    }
+                }
+            },
         )?;
         // The disk is stopped and every request completed: the disk holds every write of
         // the journal, and a STOP marker says so once both are durable. Every segment is

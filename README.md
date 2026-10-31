@@ -66,7 +66,9 @@ Object Lock and a default retention, so that deleting the cluster, or the histor
 **Phase 3 — the block journal in Kubernetes**
 
 - [x] The agent on a real disk, its journal cut into segments
-- [ ] A CSI driver that wraps the real one and stacks the agent on each volume
+- [x] A CSI driver that wraps the real one and stacks the agent on each volume. Under pgbench, the agent
+      killed twice and the node plugin restarted are pauses under a second: no failed transaction, no
+      acknowledged row lost
 - [ ] The segments sent to S3, with a `VolumeSnapshot` as keyframe
 - [ ] A volume restored as it was at any instant
 - [ ] The demo on a real cloud cluster
