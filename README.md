@@ -31,6 +31,11 @@ Secrets are encrypted with [age](https://age-encryption.org) before they are wri
 recorded at all without a public key. Reading or restoring them takes the private key:
 `--age-identity backreel.key`.
 
+With `--to s3://bucket/prefix`, `record` sends each closed segment to an S3-compatible bucket and
+keeps no copy; the other commands read it back with `--from s3://bucket/prefix`. Give the bucket
+Object Lock and a default retention, so that deleting the cluster, or the history, is not possible:
+`record` warns when it has neither.
+
 ## Status
 
 **Phase 0 — foundations**
@@ -44,7 +49,7 @@ recorded at all without a public key. Reading or restoring them takes the privat
 - [x] `history`, `at` and `diff` read the history without a cluster
 - [x] A namespace restored as it was, after a dry run and a diff
 - [x] Secrets encrypted before they are written
-- [ ] The history sent to S3
+- [x] The history sent to S3, under Object Lock
 
 ## License
 

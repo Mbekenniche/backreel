@@ -18,13 +18,13 @@ const maxLine = 16 << 20
 
 // ReadAll returns the records of every closed segment in dir, in sequence order.
 func ReadAll(dir string) ([]Record, error) {
-	paths, err := closedSegments(dir)
+	paths, err := ClosedSegments(dir)
 	if err != nil {
 		return nil, err
 	}
 	var all []Record
 	for _, p := range paths {
-		recs, err := readSegment(p)
+		recs, err := ReadSegment(p)
 		if err != nil {
 			return nil, fmt.Errorf("read %s: %w", filepath.Base(p), err)
 		}
@@ -36,15 +36,25 @@ func ReadAll(dir string) ([]Record, error) {
 	return all, nil
 }
 
-func closedSegments(dir string) ([]string, error) {
-	paths, err := filepath.Glob(filepath.Join(dir, "seg-*.jsonl.zst"))
+// segmentPattern matches the name of a closed segment.
+const segmentPattern = "seg-*.jsonl.zst"
+
+// ClosedSegments returns the paths of the closed segments in dir, in sequence order.
+func ClosedSegments(dir string) ([]string, error) {
+	paths, err := filepath.Glob(filepath.Join(dir, segmentPattern))
 	slices.Sort(paths)
 	return paths, err
 }
 
-// readSegment returns the records of one segment. On an error it also returns the
+// IsSegment tells whether a file name is the one of a closed segment.
+func IsSegment(name string) bool {
+	ok, _ := filepath.Match(segmentPattern, name)
+	return ok
+}
+
+// ReadSegment returns the records of one segment. On an error it also returns the
 // records read before it.
-func readSegment(path string) ([]Record, error) {
+func ReadSegment(path string) ([]Record, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -70,11 +80,11 @@ func readSegment(path string) ([]Record, error) {
 
 // lastRecord returns the sequence number and time of the last record written.
 func lastRecord(dir string) (uint64, time.Time, error) {
-	paths, err := closedSegments(dir)
+	paths, err := ClosedSegments(dir)
 	if err != nil || len(paths) == 0 {
 		return 0, time.Time{}, err
 	}
-	recs, err := readSegment(paths[len(paths)-1])
+	recs, err := ReadSegment(paths[len(paths)-1])
 	if err != nil {
 		return 0, time.Time{}, err
 	}

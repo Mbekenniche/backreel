@@ -44,6 +44,24 @@ func NewWriter(dir string) (*Writer, error) {
 	return &Writer{dir: dir, now: time.Now, seq: seq, last: last}, nil
 }
 
+// Dir returns the directory the writer writes in.
+func (w *Writer) Dir() string {
+	return w.dir
+}
+
+// ContinueAfter makes the numbering and the clock go on after a record kept elsewhere,
+// when that record is ahead of the last one in dir.
+func (w *Writer) ContinueAfter(seq uint64, t time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if seq > w.seq {
+		w.seq = seq
+	}
+	if t.After(w.last) {
+		w.last = t
+	}
+}
+
 // Write stamps the records with the next sequence numbers and the current time, then
 // appends them together: no record from another caller lands between them.
 func (w *Writer) Write(recs ...Record) error {
@@ -128,7 +146,7 @@ func recoverOpen(dir string) error {
 		return err
 	}
 	for _, path := range open {
-		recs, _ := readSegment(path)
+		recs, _ := ReadSegment(path)
 		if len(recs) > 0 {
 			if err := writeSegment(strings.TrimSuffix(path, openSuffix), recs); err != nil {
 				return err

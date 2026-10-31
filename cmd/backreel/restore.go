@@ -41,7 +41,7 @@ the current context.`,
 			if err != nil {
 				return err
 			}
-			tl, err := g.load()
+			tl, err := g.load(cmd.Context())
 			if err != nil {
 				return err
 			}

@@ -31,7 +31,7 @@ func newHistoryCmd(g *globals) *cobra.Command {
 			if !ok {
 				return fmt.Errorf("expected TYPE/NAME, got %q", args[0])
 			}
-			tl, err := g.load()
+			tl, err := g.load(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -95,7 +95,7 @@ func newAtCmd(g *globals) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			tl, err := g.load()
+			tl, err := g.load(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -152,7 +152,7 @@ func newDiffCmd(g *globals) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			tl, err := g.load()
+			tl, err := g.load(cmd.Context())
 			if err != nil {
 				return err
 			}
