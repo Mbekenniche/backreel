@@ -5,10 +5,11 @@
 # VolumeSnapshots taken under load, at 1/4 and 1/2 of it, are keyframes. The volume is then
 # unstaged, which ends its journal past every instant. An instant before the first keyframe
 # must be refused, by backreel restore-volume and, for a claim made by hand, when its
-# volume is created. For each instant T after the first keyframe, backreel restore-volume
-# makes the claim, from the latest keyframe that restores T, and PostgreSQL starts on it:
-# every row acknowledged before T must be there, none written after T, and pg_amcheck must
-# find the database sound.
+# volume is created. A claim made from the second keyframe without restore-at must hold the
+# first consistent point it serves. For each instant T after the first keyframe, backreel
+# restore-volume makes the claim, from the latest keyframe that restores T. PostgreSQL
+# starts on each claim: every row acknowledged before its instant must be there, none
+# written after it, and pg_amcheck must find the database sound.
 # Runs on the node, with the backreel command of build-csi.sh: restore.sh [seconds of load] [instants]
 set -euo pipefail
 export KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}
@@ -78,6 +79,24 @@ EOF
 # An instant in seconds, as RFC 3339.
 rfc3339() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%S.%6NZ; }
 
+# Checks the database of pod $1 against the witness at the instant $2, in seconds, and
+# prints what it found: every row acknowledged before it there, none written after it,
+# the database sound.
+check() {
+  local at acked missing after lag sound=no
+  at=$(rfc3339 "$2")
+  acked=$(awk -v t="$2" '$2 < t { print $1 }' "$work/acked" | paste -sd,)
+  missing=$(sql "$1" "select count(*) from unnest(array[${acked:-0}]::int[]) a(n)
+    where n > 0 and not exists (select from witness w where w.n = a.n)")
+  after=$(sql "$1" "select count(*) from witness where at > '$at'")
+  lag=$(sql "$1" "select round(extract(epoch from '$at'::timestamptz - max(at))::numeric, 3) from witness")
+  kubectl -n "$NS" exec "$1" -- pg_amcheck -U postgres -h 127.0.0.1 --install-missing --heapallindexed postgres \
+    >/dev/null 2>&1 && sound=yes
+  echo "acknowledged before: $(tr , '\n' <<<"$acked" | grep -c .), missing $missing; written after: $after;" \
+    "last row $lag s before; amcheck sound: $sound"
+  [ "$missing" -eq 0 ] && [ "$after" -eq 0 ] && [ "$sound" = yes ]
+}
+
 kubectl create namespace "$NS" >/dev/null
 { claim data "" ""; echo ---; pod pg data; } | kubectl -n "$NS" apply -f - >/dev/null
 kubectl -n "$NS" wait pod/pg --for=condition=Ready --timeout=300s >/dev/null
@@ -137,6 +156,26 @@ fi
 kubectl -n "$NS" delete pod pg-early --wait=true >/dev/null
 kubectl -n "$NS" delete pvc early --wait=true >/dev/null
 
+# The node notes the consistent point it brought the volume to.
+started=$(date +%s.%N)
+{ claim plain "" "dataSource: {apiGroup: snapshot.storage.k8s.io, kind: VolumeSnapshot, name: kf-2}"
+  echo ---; pod pg-plain plain; } | kubectl -n "$NS" apply -f - >/dev/null
+if kubectl -n "$NS" wait pod/pg-plain --for=condition=Ready --timeout=300s >/dev/null; then
+  took=$(awk -v a="$started" -v b="$(date +%s.%N)" 'BEGIN { printf "%.1f", b - a }')
+  vol=$(kubectl get pv "$(kubectl -n "$NS" get pvc plain -o jsonpath='{.spec.volumeName}')" -o jsonpath='{.spec.csi.volumeHandle}')
+  point=$(sudo cat "/var/lib/backreel/volumes/$vol/restored.json" | sed -n 's/.*FLUSH #[0-9]* (\([^)]*\)).*/\1/p')
+  t=$(date +%s.%N -d "$point")
+  if result=$(check pg-plain "$t"); then ok=1; else ok=0; fi
+  echo "kf-2 without restore-at: at $point, $(awk -v a="$second" -v t="$t" 'BEGIN { printf "%.3f", t - a }') s" \
+    "after it restores from, ready in $took s; $result"
+  [ "$ok" = 1 ] || failed=$((failed + 1))
+else
+  echo "kf-2 without restore-at: PostgreSQL did not start"
+  failed=$((failed + 1))
+fi
+kubectl -n "$NS" delete pod pg-plain --wait=true >/dev/null
+kubectl -n "$NS" delete pvc plain --wait=true >/dev/null
+
 for i in $(seq 1 "$INSTANTS"); do
   t=$(awk -v a="$first" -v b="$until" -v s="$RANDOM$i" 'BEGIN { srand(s); printf "%.6f", a + 1 + rand() * (b - a - 2) }')
   at=$(rfc3339 "$t")
@@ -156,17 +195,9 @@ for i in $(seq 1 "$INSTANTS"); do
     continue
   fi
   took=$(awk -v a="$started" -v b="$(date +%s.%N)" 'BEGIN { printf "%.1f", b - a }')
-  acked=$(awk -v t="$t" '$2 < t { print $1 }' "$work/acked" | paste -sd,)
-  missing=$(sql "pg-$i" "select count(*) from unnest(array[${acked:-0}]::int[]) a(n)
-    where n > 0 and not exists (select from witness w where w.n = a.n)")
-  after=$(sql "pg-$i" "select count(*) from witness where at > '$at'")
-  lag=$(sql "pg-$i" "select round(extract(epoch from '$at'::timestamptz - max(at))::numeric, 3) from witness")
-  sound=no
-  kubectl -n "$NS" exec "pg-$i" -- pg_amcheck -U postgres -h 127.0.0.1 --install-missing --heapallindexed postgres \
-    >/dev/null 2>&1 && sound=yes
-  echo "#$i at $at: from $chose (want $want), ready in $took s; acknowledged before: $(tr , '\n' <<<"$acked" | grep -c .)," \
-    "missing $missing; written after: $after; last row $lag s before; amcheck sound: $sound"
-  [ "$chose" = "$want" ] && [ "$missing" -eq 0 ] && [ "$after" -eq 0 ] && [ "$sound" = yes ] || failed=$((failed + 1))
+  if result=$(check "pg-$i" "$t"); then ok=1; else ok=0; fi
+  echo "#$i at $at: from $chose (want $want), ready in $took s; $result"
+  [ "$ok" = 1 ] && [ "$chose" = "$want" ] || failed=$((failed + 1))
   kubectl -n "$NS" delete pod "pg-$i" --wait=true >/dev/null
   kubectl -n "$NS" delete pvc "at-$i" --wait=true >/dev/null
 done

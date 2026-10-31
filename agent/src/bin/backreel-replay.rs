@@ -15,8 +15,12 @@ struct Args {
     #[arg(long)]
     journal_dir: PathBuf,
     /// Instant, in RFC 3339 (2026-10-31T14:32:07.250Z), or "now".
-    #[arg(long)]
-    at: String,
+    #[arg(long, required_unless_present = "first")]
+    at: Option<String>,
+    /// With --onto, bring the keyframe to the first consistent point it serves instead:
+    /// a keyframe alone is a copy taken while the disk was written.
+    #[arg(long, requires = "onto", conflicts_with = "at")]
+    first: bool,
     /// File to write the disk to.
     #[arg(long, required_unless_present = "onto", conflicts_with = "onto")]
     out: Option<PathBuf>,
@@ -39,34 +43,33 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let at = if args.at == "now" {
-        SystemTime::now()
-    } else {
-        humantime::parse_rfc3339_weak(&args.at)
-            .with_context(|| format!("read {:?} as an RFC 3339 instant", args.at))?
-    };
-    let at_ns = at.duration_since(UNIX_EPOCH)?.as_nanos() as u64;
-    let (disk, r) = match (&args.onto, &args.out) {
-        (Some(disk), _) => {
+    let at_ns = args.at.as_deref().map(instant_ns).transpose()?;
+    let dir = &args.journal_dir;
+    let (disk, r) = match (&args.onto, &args.out, at_ns) {
+        (Some(disk), _, at) => {
             let (lo, upto) = (args.from.unwrap(), args.upto.unwrap());
-            (
-                disk,
-                replay::onto(&args.journal_dir, at_ns, disk, lo, upto)?,
-            )
+            let r = match at {
+                Some(at) => replay::onto(dir, at, disk, lo, upto)?,
+                None => replay::onto_first(dir, disk, lo, upto)?,
+            };
+            (disk, r)
         }
-        (None, Some(out)) => (
-            out,
-            replay::replay(&args.journal_dir, at_ns, out, args.update)?,
-        ),
-        (None, None) => unreachable!("clap requires --out or --onto"),
+        (None, Some(out), Some(at)) => (out, replay::replay(dir, at, out, args.update)?),
+        _ => unreachable!("clap requires --out or --onto, and --at without --onto"),
     };
     let flush = UNIX_EPOCH + Duration::from_nanos(r.flush_ns);
+    let what = match at_ns {
+        Some(at) => format!(
+            "{:.6} s before the instant asked",
+            (at - r.flush_ns) as f64 / 1e9
+        ),
+        None => "the first consistent point of the keyframe".to_string(),
+    };
     println!(
-        "Disk written to {} as it was at FLUSH #{} ({}), {:.6} s before the instant asked.",
+        "Disk written to {} as it was at FLUSH #{} ({}), {what}.",
         disk.display(),
         r.flush_seq,
-        humantime::format_rfc3339_millis(flush),
-        (at_ns - r.flush_ns) as f64 / 1e9
+        humantime::format_rfc3339_micros(flush),
     );
     let from = if args.onto.is_some() {
         "The keyframe already there"
@@ -83,4 +86,15 @@ fn main() -> Result<()> {
         println!("The journal ends on a damaged record, as after a crash: the records after it are ignored.");
     }
     Ok(())
+}
+
+/// Reads an instant, in RFC 3339 or "now", in nanoseconds since the epoch.
+fn instant_ns(s: &str) -> Result<u64> {
+    let at = if s == "now" {
+        SystemTime::now()
+    } else {
+        humantime::parse_rfc3339_weak(s)
+            .with_context(|| format!("read {s:?} as an RFC 3339 instant"))?
+    };
+    Ok(at.duration_since(UNIX_EPOCH)?.as_nanos() as u64)
 }

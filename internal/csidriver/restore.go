@@ -23,6 +23,10 @@ import (
 // driver; when the node first stages it, the writes of the source volume's journal, from
 // the keyframe's lo to the last FLUSH at or before the instant, are written to its block
 // device, before its agent serves it. Its own journal starts there.
+//
+// Without the annotation, the claim asks for the snapshot itself. A keyframe, copied
+// while the disk was written, is no state the disk was ever in: its volume is brought to
+// the first consistent point the keyframe serves, the first FLUSH from its upto on.
 
 const (
 	// restoreAtKey is the annotation of the claim, then a key of the volume's context.
@@ -34,10 +38,10 @@ const (
 	pvcNamespaceKey = "csi.storage.k8s.io/pvc/namespace"
 )
 
-// restoreContext returns the context that tells the node to restore the volume, when the
-// claim has the annotation and the volume is made from a snapshot. The instant must be
-// one the keyframe restores: refused here, the claim says why; on the node, it would
-// only fail its pod, again and again.
+// restoreContext returns the context that tells the node to restore the volume, when it
+// is made from a keyframe, or from a snapshot and its claim has the annotation. The
+// instant must be one the keyframe restores: refused here, the claim says why; on the
+// node, it would only fail its pod, again and again.
 func (d *Driver) restoreContext(ctx context.Context, req *csi.CreateVolumeRequest, namespace, name string) (map[string]string, error) {
 	snap := req.GetVolumeContentSource().GetSnapshot()
 	if snap == nil || d.kube == nil || name == "" {
@@ -47,26 +51,32 @@ func (d *Driver) restoreContext(ctx context.Context, req *csi.CreateVolumeReques
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "read the claim %s/%s: %v", namespace, name, err)
 	}
-	at, ok := pvc.Annotations[restoreAtKey]
-	if !ok {
-		return nil, nil
-	}
-	t, err := time.Parse(time.RFC3339Nano, at)
-	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "annotation %s: %v", restoreAtKey, err)
-	}
+	at, asked := pvc.Annotations[restoreAtKey]
 	src := pvc.Spec.DataSource
 	if src == nil || src.Kind != "VolumeSnapshot" {
-		return nil, status.Errorf(codes.InvalidArgument, "claim %s/%s: %s needs a VolumeSnapshot as data source", namespace, name, restoreAtKey)
+		if asked {
+			return nil, status.Errorf(codes.InvalidArgument, "claim %s/%s: %s needs a VolumeSnapshot as data source", namespace, name, restoreAtKey)
+		}
+		return nil, nil
 	}
 	vs, err := d.dyn.Resource(volumeSnapshots).Namespace(namespace).Get(ctx, src.Name, metav1.GetOptions{})
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "read the VolumeSnapshot %s/%s: %v", namespace, src.Name, err)
 	}
 	earliest, err := time.Parse(time.RFC3339Nano, vs.GetAnnotations()[earliestKey])
-	if err != nil {
+	switch {
+	case err != nil && asked:
 		return nil, status.Errorf(codes.FailedPrecondition,
 			"VolumeSnapshot %s/%s is not a keyframe: it restores no instant (taken of a volume no pod used?)", namespace, src.Name)
+	case err != nil:
+		// A snapshot of a volume no pod used: nothing wrote to it while it was cut.
+		return nil, nil
+	case !asked:
+		return map[string]string{restoreFromKey: snap.GetSnapshotId()}, nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, at)
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "annotation %s: %v", restoreAtKey, err)
 	}
 	if err := restores(earliest, t, time.Now()); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "VolumeSnapshot %s/%s %v", namespace, src.Name, err)
@@ -93,10 +103,11 @@ func restores(earliest, t, now time.Time) error {
 
 func (p paths) restored() string { return filepath.Join(p.state, "restored.json") }
 
-// restore brings the block device of a new volume to the instant its context names, once.
+// restore brings the block device of a new volume to the instant its context names, or
+// to the first consistent point of its keyframe, once.
 func (d *Driver) restore(ctx context.Context, volume string, vc map[string]string, p paths) error {
 	at, snap := vc[restoreAtKey], vc[restoreFromKey]
-	if at == "" {
+	if snap == "" {
 		return nil
 	}
 	if _, err := os.Stat(p.restored()); err == nil {
@@ -128,8 +139,15 @@ func (d *Driver) restore(ctx context.Context, volume string, vc map[string]strin
 	if err != nil {
 		return status.Errorf(codes.Unavailable, "fetch the journal of %s: %v", k.Volume, err)
 	}
-	out, err := exec.CommandContext(ctx, d.cfg.Replay, "--journal-dir", dir, "--at", at, "--onto", p.device(),
-		"--from", strconv.FormatUint(k.Lo, 10), "--upto", strconv.FormatUint(k.Upto, 10)).CombinedOutput()
+	args := []string{"--journal-dir", dir, "--onto", p.device(),
+		"--from", strconv.FormatUint(k.Lo, 10), "--upto", strconv.FormatUint(k.Upto, 10)}
+	if at == "" {
+		at = "first"
+		args = append(args, "--first")
+	} else {
+		args = append(args, "--at", at)
+	}
+	out, err := exec.CommandContext(ctx, d.cfg.Replay, args...).CombinedOutput()
 	report := strings.TrimSpace(string(out))
 	if err != nil {
 		// Most often the bucket does not reach past the instant yet: later, it will.

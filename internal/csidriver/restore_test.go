@@ -44,21 +44,29 @@ func TestRestoreOnlyAtAnInstantTheKeyframeRestores(t *testing.T) {
 	earliest := time.Now().Add(-time.Hour).UTC()
 	at := func(d time.Duration) string { return earliest.Add(d).Format(time.RFC3339Nano) }
 	for _, c := range []struct {
-		name, at, snapshot string
-		want               codes.Code
+		// at is the annotation of the claim, none when empty; from, the snapshot the
+		// volume context names.
+		name, at, snapshot, from string
+		want                     codes.Code
 	}{
-		{"after the keyframe", at(time.Minute), "kf", codes.OK},
-		{"at its earliest instant", at(0), "kf", codes.OK},
-		{"before it", at(-time.Second), "kf", codes.InvalidArgument},
-		{"in the future", at(2 * time.Hour), "kf", codes.InvalidArgument},
-		{"from a snapshot that is no keyframe", at(time.Minute), "plain", codes.FailedPrecondition},
+		{"after the keyframe", at(time.Minute), "kf", "snap-1", codes.OK},
+		{"at its earliest instant", at(0), "kf", "snap-1", codes.OK},
+		{"before it", at(-time.Second), "kf", "", codes.InvalidArgument},
+		{"in the future", at(2 * time.Hour), "kf", "", codes.InvalidArgument},
+		{"from a snapshot that is no keyframe", at(time.Minute), "plain", "", codes.FailedPrecondition},
+		{"the keyframe itself", "", "kf", "snap-1", codes.OK},
+		{"a snapshot that is no keyframe itself", "", "plain", "", codes.OK},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := &wrapped{}
 			d := relay(t, w)
 			group := "snapshot.storage.k8s.io"
+			var annotations map[string]string
+			if c.at != "" {
+				annotations = map[string]string{restoreAtKey: c.at}
+			}
 			d.kube = kubefake.NewClientset(&corev1.PersistentVolumeClaim{
-				ObjectMeta: metav1.ObjectMeta{Namespace: "shop", Name: "restored", Annotations: map[string]string{restoreAtKey: c.at}},
+				ObjectMeta: metav1.ObjectMeta{Namespace: "shop", Name: "restored", Annotations: annotations},
 				Spec: corev1.PersistentVolumeClaimSpec{
 					DataSource: &corev1.TypedLocalObjectReference{APIGroup: &group, Kind: "VolumeSnapshot", Name: c.snapshot},
 				},
@@ -84,8 +92,8 @@ func TestRestoreOnlyAtAnInstantTheKeyframeRestores(t *testing.T) {
 				return
 			}
 			vc := resp.GetVolume().GetVolumeContext()
-			if vc[restoreFromKey] != "snap-1" || vc[restoreAtKey] != c.at {
-				t.Errorf("volume context %v, want the snapshot and the instant", vc)
+			if vc[restoreFromKey] != c.from || vc[restoreAtKey] != c.at {
+				t.Errorf("volume context %v, want snapshot %q and instant %q", vc, c.from, c.at)
 			}
 		})
 	}

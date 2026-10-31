@@ -67,9 +67,12 @@ fn write_state(out: &Path, s: &State) -> io::Result<()> {
     fs::rename(&tmp, &path)
 }
 
+/// A FLUSH of the journal: its sequence number and time.
+type Flush = (u64, u64);
+
 /// Finds the last FLUSH at or before at_ns, reading the journal from the record `from`.
 /// Also tells whether the journal read ended damaged, and whether it went past at_ns.
-fn last_flush(dir: &Path, from: u64, at_ns: u64) -> Result<(Option<(u64, u64)>, bool, bool)> {
+fn last_flush(dir: &Path, from: u64, at_ns: u64) -> Result<(Option<Flush>, bool, bool)> {
     let mut r = JournalReader::new(dir, from)?;
     let mut found = None;
     let mut past = false;
@@ -163,6 +166,35 @@ pub fn onto(dir: &Path, at_ns: u64, disk: &Path, lo: u64, upto: u64) -> Result<R
         flush_seq >= upto,
         "the last FLUSH before that instant, #{flush_seq}, comes before the keyframe is whole (#{upto})"
     );
+    bring(dir, disk, lo, (flush_seq, flush_ns), damaged)
+}
+
+/// Brings a disk that holds a keyframe to the first consistent point the keyframe
+/// serves: the first FLUSH from `upto` on. Copied while the disk was written, a keyframe
+/// alone is no state the disk was ever in.
+pub fn onto_first(dir: &Path, disk: &Path, lo: u64, upto: u64) -> Result<Report> {
+    let mut r = JournalReader::new(dir, lo).context("read the journal")?;
+    let mut flush = None;
+    while let Some(rec) = r.next_record()? {
+        if rec.header.kind == Kind::Flush && rec.header.seq >= upto {
+            flush = Some((rec.header.seq, rec.header.time_ns));
+            break;
+        }
+    }
+    let Some(flush) = flush else {
+        bail!("the journal holds no consistent point (FLUSH) after the keyframe yet");
+    };
+    bring(dir, disk, lo, flush, r.damaged)
+}
+
+/// Writes to a disk that holds a keyframe the writes from `lo` to a FLUSH.
+fn bring(
+    dir: &Path,
+    disk: &Path,
+    lo: u64,
+    (flush_seq, flush_ns): Flush,
+    damaged: bool,
+) -> Result<Report> {
     let f = OpenOptions::new().write(true).open(disk)?;
     let (writes, bytes) = apply(dir, lo, flush_seq, &f)?;
     Ok(Report {
@@ -458,6 +490,28 @@ mod tests {
             onto(b.dir.path(), u64::MAX, &b.out(), lo, upto).is_err(),
             "the journal does not reach past that instant"
         );
+
+        fs::write(b.out(), &keyframe).unwrap();
+        let r = onto_first(b.dir.path(), &b.out(), lo, upto).unwrap();
+        let (t, truth) = &b.truths[served];
+        assert_eq!(r.flush_ns, *t, "not the first flush the keyframe serves");
+        assert!(
+            fs::read(b.out()).unwrap() == *truth,
+            "disk differs at the first flush the keyframe serves"
+        );
+    }
+
+    #[test]
+    fn a_keyframe_with_no_flush_after_it_is_an_error() {
+        let mut b = Bench::new();
+        b.write(0, 512, 9);
+        b.flush();
+        let lo = b.journal.next_seq();
+        b.write(512, 512, 7);
+        let upto = b.journal.next_seq();
+        b.write(1024, 512, 5);
+        fs::write(b.out(), &b.disk).unwrap();
+        assert!(onto_first(b.dir.path(), &b.out(), lo, upto).is_err());
     }
 
     #[test]
