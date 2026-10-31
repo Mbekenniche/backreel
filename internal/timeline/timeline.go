@@ -11,6 +11,9 @@ import (
 	"strings"
 	"time"
 
+	"filippo.io/age"
+
+	"github.com/Mbekenniche/backreel/internal/seal"
 	"github.com/Mbekenniche/backreel/internal/store"
 )
 
@@ -40,11 +43,25 @@ type Timeline struct {
 	types   map[string]store.ResourceType
 }
 
-// Load reads the history in dir.
-func Load(dir string) (*Timeline, error) {
+// Load reads the history in dir. With identities, it decrypts the sealed objects;
+// without, they stay stubs that only name them.
+func Load(dir string, identities []age.Identity) (*Timeline, error) {
 	recs, err := store.ReadAll(dir)
 	if err != nil {
 		return nil, err
+	}
+	if len(identities) > 0 {
+		for i, r := range recs {
+			if len(r.Sealed) == 0 {
+				continue
+			}
+			obj, err := seal.Open(r.Sealed, identities)
+			if err != nil {
+				k := keyOf(r)
+				return nil, fmt.Errorf("decrypt %s %s/%s: %w", r.Resource, k.Namespace, k.Name, err)
+			}
+			recs[i].Object, recs[i].Sealed = obj, nil
+		}
 	}
 	return New(recs), nil
 }
@@ -98,15 +115,27 @@ type State struct {
 	// Types holds every resource the history has watched, at any time.
 	Types   map[string]store.ResourceType
 	Objects map[Key]json.RawMessage
+	// Sealed marks the objects still encrypted: Objects holds only their stub.
+	Sealed map[Key]bool
 	// Unknown lists the resources whose state at At the history cannot tell: not
 	// recorded yet, or inside a gap.
 	Unknown []string
 }
 
+// set records the version of an object at the instant being rebuilt.
+func (s State) set(k Key, r store.Record) {
+	s.Objects[k] = r.Object
+	if len(r.Sealed) > 0 {
+		s.Sealed[k] = true
+	} else {
+		delete(s.Sealed, k)
+	}
+}
+
 // At rebuilds the state at an instant: the last complete keyframe of each resource,
 // then every event after it, up to that instant.
 func (t *Timeline) At(at time.Time) State {
-	s := State{At: at, Types: t.types, Objects: map[Key]json.RawMessage{}}
+	s := State{At: at, Types: t.types, Objects: map[Key]json.RawMessage{}, Sealed: map[Key]bool{}}
 	known := map[string]bool{}
 	pending := map[string][]int{}
 	for i, r := range t.records {
@@ -125,16 +154,18 @@ func (t *Timeline) At(at time.Time) State {
 				continue // cut short: not a complete state
 			}
 			maps.DeleteFunc(s.Objects, func(k Key, _ json.RawMessage) bool { return k.Resource == r.Resource })
+			maps.DeleteFunc(s.Sealed, func(k Key, _ bool) bool { return k.Resource == r.Resource })
 			for _, j := range idx {
-				s.Objects[t.keys[j]] = t.records[j].Object
+				s.set(t.keys[j], t.records[j])
 			}
 			known[r.Resource] = true
 		case store.Gap:
 			delete(known, r.Resource)
 		case store.Added, store.Modified:
-			s.Objects[t.keys[i]] = r.Object
+			s.set(t.keys[i], r)
 		case store.Deleted:
 			delete(s.Objects, t.keys[i])
+			delete(s.Sealed, t.keys[i])
 		}
 	}
 	// A gap written after the instant can still cover it.
@@ -171,23 +202,33 @@ func (s State) Select(namespace string) []Key {
 }
 
 // Change is an object that differs between two instants. Before or After is nil when
-// the object did not exist then.
+// the object did not exist then. Sealed means the object is encrypted: it changed, but
+// Before and After only name it.
 type Change struct {
 	Key           Key
 	Before, After json.RawMessage
+	Sealed        bool
 }
 
 // Diff lists the objects of a namespace that differ between two states. It ignores
-// what the cluster rewrites on its own: the status and the server-side metadata.
+// what the cluster rewrites on its own: the status and the server-side metadata. An
+// encrypted object counts as changed when its resourceVersion did.
 func Diff(a, b State, namespace string) []Change {
 	keys := append(a.Select(namespace), b.Select(namespace)...)
 	slices.SortFunc(keys, compareKeys)
 	keys = slices.Compact(keys)
 	var changes []Change
 	for _, k := range keys {
-		before, after := Clean(a.Objects[k], false), Clean(b.Objects[k], false)
+		ra, rb := a.Objects[k], b.Objects[k]
+		if ra != nil && rb != nil && (a.Sealed[k] || b.Sealed[k]) {
+			if !bytes.Equal(ra, rb) {
+				changes = append(changes, Change{Key: k, Before: ra, After: rb, Sealed: true})
+			}
+			continue
+		}
+		before, after := Clean(ra, false), Clean(rb, false)
 		if !bytes.Equal(before, after) {
-			changes = append(changes, Change{Key: k, Before: before, After: after})
+			changes = append(changes, Change{Key: k, Before: before, After: after, Sealed: a.Sealed[k] || b.Sealed[k]})
 		}
 	}
 	return changes
@@ -227,6 +268,8 @@ type Entry struct {
 	RV      string
 	Changed []string
 	Gap     Gap
+	// Sealed means the object is encrypted: Changed cannot say what changed.
+	Sealed bool
 }
 
 // History returns every moment in the life of an object, in time order.
@@ -243,10 +286,10 @@ func (t *Timeline) History(k Key) []Entry {
 			// during a gap.
 			changed := ChangedPaths(prev, r.Object)
 			if prev == nil || len(changed) > 0 {
-				out = append(out, Entry{Time: r.Time, Type: r.Type, RV: r.RV, Changed: changed})
+				out = append(out, Entry{Time: r.Time, Type: r.Type, RV: r.RV, Changed: changed, Sealed: len(r.Sealed) > 0})
 			}
 		case store.Added, store.Modified, store.Deleted:
-			e := Entry{Time: r.Time, Type: r.Type, RV: r.RV}
+			e := Entry{Time: r.Time, Type: r.Type, RV: r.RV, Sealed: len(r.Sealed) > 0}
 			if r.Type == store.Modified {
 				e.Changed = ChangedPaths(prev, r.Object)
 			}

@@ -18,7 +18,7 @@ import (
 
 const timeLayout = "2006-01-02 15:04:05.000"
 
-func newHistoryCmd(dir *string) *cobra.Command {
+func newHistoryCmd(g *globals) *cobra.Command {
 	var namespace string
 	var since time.Duration
 	cmd := &cobra.Command{
@@ -31,7 +31,7 @@ func newHistoryCmd(dir *string) *cobra.Command {
 			if !ok {
 				return fmt.Errorf("expected TYPE/NAME, got %q", args[0])
 			}
-			tl, err := timeline.Load(*dir)
+			tl, err := g.load()
 			if err != nil {
 				return err
 			}
@@ -67,7 +67,11 @@ func newHistoryCmd(dir *string) *cobra.Command {
 					}
 					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", e.Time.Local().Format(timeLayout), e.Type, e.RV, what)
 				default:
-					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", e.Time.Local().Format(timeLayout), e.Type, e.RV, summarize(e.Changed))
+					what := summarize(e.Changed)
+					if e.Sealed && e.Type == store.Modified {
+						what = "encrypted: give --age-identity to see what changed"
+					}
+					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", e.Time.Local().Format(timeLayout), e.Type, e.RV, what)
 				}
 			}
 			return tw.Flush()
@@ -78,7 +82,7 @@ func newHistoryCmd(dir *string) *cobra.Command {
 	return cmd
 }
 
-func newAtCmd(dir *string) *cobra.Command {
+func newAtCmd(g *globals) *cobra.Command {
 	var namespace, output string
 	cmd := &cobra.Command{
 		Use:     "at TIME",
@@ -91,7 +95,7 @@ func newAtCmd(dir *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			tl, err := timeline.Load(*dir)
+			tl, err := g.load()
 			if err != nil {
 				return err
 			}
@@ -99,6 +103,7 @@ func newAtCmd(dir *string) *cobra.Command {
 			warnUnknown(cmd.ErrOrStderr(), s)
 			out := cmd.OutOrStdout()
 			keys := s.Select(namespace)
+			warnSealed(cmd.ErrOrStderr(), s, keys)
 			switch output {
 			case "yaml":
 				for _, k := range keys {
@@ -106,7 +111,11 @@ func newAtCmd(dir *string) *cobra.Command {
 					if err != nil {
 						return err
 					}
-					fmt.Fprintf(out, "---\n%s", y)
+					fmt.Fprint(out, "---\n")
+					if s.Sealed[k] {
+						fmt.Fprint(out, "# encrypted: give --age-identity to read it\n")
+					}
+					fmt.Fprintf(out, "%s", y)
 				}
 				return nil
 			case "table":
@@ -125,7 +134,7 @@ func newAtCmd(dir *string) *cobra.Command {
 	return cmd
 }
 
-func newDiffCmd(dir *string) *cobra.Command {
+func newDiffCmd(g *globals) *cobra.Command {
 	var namespace string
 	cmd := &cobra.Command{
 		Use:     "diff FROM TO",
@@ -143,7 +152,7 @@ func newDiffCmd(dir *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			tl, err := timeline.Load(*dir)
+			tl, err := g.load()
 			if err != nil {
 				return err
 			}
@@ -167,6 +176,10 @@ func newDiffCmd(dir *string) *cobra.Command {
 					continue
 				case c.After == nil:
 					fmt.Fprintf(out, "- %s %s (deleted)\n", kind, describe(c.Key))
+					continue
+				}
+				if c.Sealed {
+					fmt.Fprintf(out, "~ %s %s (encrypted: give --age-identity to see the change)\n", kind, describe(c.Key))
 					continue
 				}
 				fmt.Fprintf(out, "~ %s %s\n", kind, describe(c.Key))
@@ -211,6 +224,18 @@ func warnUnknown(w io.Writer, s timeline.State) {
 	}
 	fmt.Fprintf(w, "Warning: at %s, the history does not know %d resource(s), not recorded yet or inside a gap: %s\n",
 		s.At.Local().Format(timeLayout), len(s.Unknown), summarize(s.Unknown))
+}
+
+func warnSealed(w io.Writer, s timeline.State, keys []timeline.Key) {
+	n := 0
+	for _, k := range keys {
+		if s.Sealed[k] {
+			n++
+		}
+	}
+	if n > 0 {
+		fmt.Fprintf(w, "Note: %d object(s) are encrypted; give --age-identity to read them.\n", n)
+	}
 }
 
 func describe(k timeline.Key) string {

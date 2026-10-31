@@ -81,6 +81,16 @@ func Build(ctx context.Context, dyn dynamic.Interface, s timeline.State, namespa
 	if _, ok := s.Objects[nsKey]; !ok {
 		return nil, fmt.Errorf("namespace %s did not exist at that instant", namespace)
 	}
+	var sealed []string
+	for _, k := range s.Select(namespace) {
+		if s.Sealed[k] && !unknown[k.Resource] {
+			sealed = append(sealed, k.Name)
+		}
+	}
+	if len(sealed) > 0 {
+		return nil, fmt.Errorf("%d object(s) are encrypted in the history (%s): give the private key with --age-identity",
+			len(sealed), strings.Join(sealed, ", "))
+	}
 
 	desired := map[timeline.Key]bool{}
 	for _, k := range append([]timeline.Key{nsKey}, s.Select(namespace)...) {

@@ -14,10 +14,9 @@ import (
 	"k8s.io/client-go/dynamic"
 
 	"github.com/Mbekenniche/backreel/internal/restore"
-	"github.com/Mbekenniche/backreel/internal/timeline"
 )
 
-func newRestoreCmd(dir *string) *cobra.Command {
+func newRestoreCmd(g *globals) *cobra.Command {
 	var namespace, at, kubeconfig, kubecontext string
 	var apply, yes, prune bool
 	cmd := &cobra.Command{
@@ -42,7 +41,7 @@ the current context.`,
 			if err != nil {
 				return err
 			}
-			tl, err := timeline.Load(*dir)
+			tl, err := g.load()
 			if err != nil {
 				return err
 			}

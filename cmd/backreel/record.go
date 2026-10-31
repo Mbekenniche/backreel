@@ -12,11 +12,13 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/Mbekenniche/backreel/internal/record"
+	"github.com/Mbekenniche/backreel/internal/seal"
 	"github.com/Mbekenniche/backreel/internal/store"
 )
 
-func newRecordCmd(dir *string) *cobra.Command {
+func newRecordCmd(g *globals) *cobra.Command {
 	var kubeconfig, kubecontext string
+	var recipients []string
 	opts := record.Options{
 		KeyframeEvery: 10 * time.Minute,
 		SegmentEvery:  5 * time.Second,
@@ -34,7 +36,10 @@ func newRecordCmd(dir *string) *cobra.Command {
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			w, err := store.NewWriter(*dir)
+			if opts.Recipients, err = seal.ParseRecipients(recipients); err != nil {
+				return err
+			}
+			w, err := store.NewWriter(g.dir)
 			if err != nil {
 				return err
 			}
@@ -42,7 +47,7 @@ func newRecordCmd(dir *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			slog.Info("recording", "context", name, "server", cfg.Host, "dir", *dir)
+			slog.Info("recording", "context", name, "server", cfg.Host, "dir", g.dir)
 			return r.Run(ctx)
 		},
 	}
@@ -53,6 +58,7 @@ func newRecordCmd(dir *string) *cobra.Command {
 	f.DurationVar(&opts.SegmentEvery, "segment-every", opts.SegmentEvery, "interval after which the current segment is closed and readable")
 	f.StringSliceVar(&opts.Exclude, "exclude", opts.Exclude, "resources never recorded, as name or name.group")
 	f.StringSliceVar(&opts.StatusOnly, "skip-status-only", opts.StatusOnly, "resources whose status-only updates are not recorded")
+	f.StringSliceVar(&recipients, "age-recipient", nil, "public key the Secrets are encrypted for (age1…); without one, Secrets are not recorded")
 	return cmd
 }
 

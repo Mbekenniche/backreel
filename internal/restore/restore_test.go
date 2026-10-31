@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -207,5 +209,18 @@ func TestPrepare(t *testing.T) {
 	}
 	if _, found, _ := unstructured.NestedMap(d.Object, "status"); found {
 		t.Error("the status must go")
+	}
+}
+
+func TestBuildRefusesSealedObjects(t *testing.T) {
+	s := then()
+	s.Types = maps.Clone(types)
+	s.Types["v1/secrets"] = store.ResourceType{ID: "v1/secrets", Version: "v1", Name: "secrets", Kind: "Secret", Namespaced: true}
+	k := timeline.Key{Resource: "v1/secrets", Namespace: "shop", Name: "db"}
+	s.Objects[k] = json.RawMessage(`{"apiVersion":"v1","kind":"Secret","metadata":{"namespace":"shop","name":"db"}}`)
+	s.Sealed = map[timeline.Key]bool{k: true}
+	_, err := Build(context.Background(), cluster(), s, "shop", false)
+	if err == nil || !strings.Contains(err.Error(), "--age-identity") {
+		t.Errorf("Build = %v, want a refusal that asks for the key", err)
 	}
 }

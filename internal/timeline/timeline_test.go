@@ -4,9 +4,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"filippo.io/age"
+
+	"github.com/Mbekenniche/backreel/internal/seal"
 	"github.com/Mbekenniche/backreel/internal/store"
 )
 
@@ -175,5 +179,68 @@ func TestResolveType(t *testing.T) {
 	}
 	if _, err := ResolveType(types, "nope"); err == nil {
 		t.Error("an unknown type must be an error")
+	}
+}
+
+const secrets = "v1/secrets"
+
+func sealedSecret(t *testing.T, id *age.X25519Identity, rv, password string) (json.RawMessage, []byte) {
+	t.Helper()
+	obj := fmt.Sprintf(`{"apiVersion":"v1","kind":"Secret","metadata":{"namespace":"prod","name":"db","resourceVersion":%q},"data":{"password":%q}}`, rv, password)
+	stub, sealed, err := seal.Seal([]byte(obj), []age.Recipient{id.Recipient()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stub, sealed
+}
+
+func TestSealedObjects(t *testing.T) {
+	id, _ := age.GenerateX25519Identity()
+	stub1, sealed1 := sealedSecret(t, id, "1", "aaa")
+	stub2, sealed2 := sealedSecret(t, id, "2", "bbb")
+	recs := []store.Record{
+		{Seq: 1, Time: sec(0), Type: store.Start},
+		{Seq: 2, Time: sec(0), Type: store.Types, Types: []store.ResourceType{{ID: secrets, Version: "v1", Name: "secrets", Kind: "Secret", Namespaced: true}}},
+		{Seq: 3, Time: sec(1), Type: store.Snapshot, Resource: secrets, Object: stub1, Sealed: sealed1},
+		{Seq: 4, Time: sec(1), Type: store.Keyframe, Resource: secrets, Count: 1},
+		{Seq: 5, Time: sec(10), Type: store.Modified, Resource: secrets, Object: stub2, Sealed: sealed2},
+	}
+	k := Key{Resource: secrets, Namespace: "prod", Name: "db"}
+
+	// Without the key: the Secret is named, marked sealed, and its change still shows.
+	tl := New(recs)
+	if s := tl.At(sec(5)); !s.Sealed[k] || s.Objects[k] == nil {
+		t.Errorf("at 5 s: sealed %v, object %s", s.Sealed[k], s.Objects[k])
+	}
+	changes := Diff(tl.At(sec(5)), tl.At(sec(15)), "prod")
+	if len(changes) != 1 || !changes[0].Sealed {
+		t.Errorf("changes = %+v, want the Secret changed and sealed", changes)
+	}
+
+	// With the key, Load opens it.
+	dir := t.TempDir()
+	w, err := store.NewWriter(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range recs {
+		if err := w.Write(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := Load(dir, []age.Identity{id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := opened.At(time.Now().Add(time.Minute))
+	if s.Sealed[k] || !strings.Contains(string(s.Objects[k]), `"bbb"`) {
+		t.Errorf("with the key: sealed %v, object %s", s.Sealed[k], s.Objects[k])
+	}
+	other, _ := age.GenerateX25519Identity()
+	if _, err := Load(dir, []age.Identity{other}); err == nil {
+		t.Error("a wrong key must be an error, not a silent stub")
 	}
 }

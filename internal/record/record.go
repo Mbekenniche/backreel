@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"filippo.io/age"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -23,6 +24,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 
+	"github.com/Mbekenniche/backreel/internal/seal"
 	"github.com/Mbekenniche/backreel/internal/store"
 )
 
@@ -38,12 +40,14 @@ type Options struct {
 	// StatusOnly lists the resources whose updates that change nothing but the status
 	// are not recorded.
 	StatusOnly []string
+	// Recipients are the public keys the Secrets are encrypted for. Without any, the
+	// Secrets are not recorded: they never reach the history in clear.
+	Recipients []age.Recipient
 }
 
 var (
-	// DefaultExclude leaves out what changes all the time and is never restored, and
-	// the Secrets until they are encrypted before they are written.
-	DefaultExclude = []string{"events", "leases.coordination.k8s.io", "endpoints", "endpointslices.discovery.k8s.io", "secrets"}
+	// DefaultExclude leaves out what changes all the time and is never restored.
+	DefaultExclude = []string{"events", "leases.coordination.k8s.io", "endpoints", "endpointslices.discovery.k8s.io"}
 	// DefaultStatusOnly lists the resources whose status changes most often.
 	DefaultStatusOnly = []string{"nodes", "pods"}
 )
@@ -70,8 +74,8 @@ func New(cfg *rest.Config, w *store.Writer, opts Options, log *slog.Logger) (*Re
 	if err != nil {
 		return nil, err
 	}
-	if !matches(opts.Exclude, "secrets", "") {
-		log.Warn("Secrets are recorded unencrypted")
+	if len(opts.Recipients) == 0 && !matches(opts.Exclude, "secrets", "") {
+		log.Warn("Secrets are not recorded: give a public key with --age-recipient to record them encrypted")
 	}
 	return &Recorder{disc: disc, dyn: dyn, w: w, opts: opts, log: log}, nil
 }
@@ -135,7 +139,8 @@ func (r *Recorder) discover() ([]store.ResourceType, error) {
 		for _, res := range l.APIResources {
 			if strings.Contains(res.Name, "/") ||
 				!slices.Contains(res.Verbs, "list") || !slices.Contains(res.Verbs, "watch") ||
-				matches(r.opts.Exclude, res.Name, gv.Group) {
+				matches(r.opts.Exclude, res.Name, gv.Group) ||
+				(isSecrets(gv.Group, res.Name) && len(r.opts.Recipients) == 0) {
 				continue
 			}
 			types = append(types, store.ResourceType{
@@ -166,6 +171,7 @@ type resource struct {
 	client     dynamic.ResourceInterface
 	log        *slog.Logger
 	statusOnly bool
+	sealed     bool
 
 	state    map[string]object
 	rv       string
@@ -182,6 +188,7 @@ func (r *Recorder) follow(ctx context.Context, t store.ResourceType) error {
 		client:     r.dyn.Resource(schema.GroupVersionResource{Group: t.Group, Version: t.Version, Resource: t.Name}),
 		log:        r.log.With("resource", t.ID),
 		statusOnly: matches(r.opts.StatusOnly, t.Name, t.Group),
+		sealed:     isSecrets(t.Group, t.Name),
 	}
 	keyframes := time.NewTicker(r.opts.KeyframeEvery)
 	defer keyframes.Stop()
@@ -217,7 +224,20 @@ func (r *Recorder) follow(ctx context.Context, t store.ResourceType) error {
 
 var errWrite = errors.New("write the history")
 
+// write appends records to the history, the objects of a sealed resource encrypted.
 func (res *resource) write(recs ...store.Record) error {
+	if res.sealed {
+		for i := range recs {
+			if len(recs[i].Object) == 0 {
+				continue
+			}
+			stub, sealed, err := seal.Seal(recs[i].Object, res.r.opts.Recipients)
+			if err != nil {
+				return errors.Join(errWrite, err)
+			}
+			recs[i].Object, recs[i].Sealed = stub, sealed
+		}
+	}
 	if err := res.r.w.Write(recs...); err != nil {
 		return errors.Join(errWrite, err)
 	}
@@ -348,6 +368,11 @@ func matches(list []string, name, group string) bool {
 		}
 	}
 	return false
+}
+
+// isSecrets tells whether a resource is the core Secrets, recorded only encrypted.
+func isSecrets(group, name string) bool {
+	return group == "" && name == "secrets"
 }
 
 // expired tells whether the API server no longer has the events asked for.

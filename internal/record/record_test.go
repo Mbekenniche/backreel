@@ -1,10 +1,46 @@
 package record
 
 import (
+	"strings"
 	"testing"
 
+	"filippo.io/age"
+
+	"github.com/Mbekenniche/backreel/internal/seal"
 	"github.com/Mbekenniche/backreel/internal/store"
 )
+
+func TestSecretsAreSealedBeforeTheyAreWritten(t *testing.T) {
+	dir := t.TempDir()
+	w, err := store.NewWriter(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := age.GenerateX25519Identity()
+	res := &resource{
+		r:      &Recorder{w: w, opts: Options{Recipients: []age.Recipient{id.Recipient()}}},
+		t:      store.ResourceType{ID: "v1/secrets", Version: "v1", Name: "secrets", Kind: "Secret"},
+		sealed: isSecrets("", "secrets"),
+	}
+	obj := `{"apiVersion":"v1","kind":"Secret","metadata":{"namespace":"shop","name":"db"},"data":{"password":"aHVudGVyMg=="}}`
+	if err := res.write(store.Record{Type: store.Added, Resource: res.t.ID, Object: []byte(obj)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := store.ReadAll(dir)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("read %d records, %v", len(recs), err)
+	}
+	if strings.Contains(string(recs[0].Object), "password") {
+		t.Errorf("the history holds the Secret in clear: %s", recs[0].Object)
+	}
+	plain, err := seal.Open(recs[0].Sealed, []age.Identity{id})
+	if err != nil || string(plain) != obj {
+		t.Errorf("sealed object = %s, %v", plain, err)
+	}
+}
 
 func TestOnlyStatusChanged(t *testing.T) {
 	base := `{"metadata":{"name":"p","resourceVersion":"1","managedFields":[{"time":"a"}]},"spec":{"x":1},"status":{"phase":"Pending"}}`

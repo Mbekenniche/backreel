@@ -19,12 +19,17 @@ Two rules hold the project together:
 
 ```sh
 go build -o bin/backreel ./cmd/backreel
-bin/backreel record --context my-dev-cluster   # writes ./backreel-history until Ctrl-C
+bin/backreel keygen -o backreel.key            # prints the public key that encrypts the Secrets
+bin/backreel record --context my-dev-cluster --age-recipient age1...   # until Ctrl-C
 bin/backreel history deploy/api -n prod
 bin/backreel at 14:32:07 -n prod
 bin/backreel diff 14:30:00 14:32:07 -n prod
 bin/backreel restore -n prod --at 10s --context my-dev-cluster   # plan and dry run; --apply writes
 ```
+
+Secrets are encrypted with [age](https://age-encryption.org) before they are written, and are not
+recorded at all without a public key. Reading or restoring them takes the private key:
+`--age-identity backreel.key`.
 
 ## Status
 
@@ -38,7 +43,8 @@ bin/backreel restore -n prod --at 10s --context my-dev-cluster   # plan and dry 
 - [x] Every resource recorded through the API: keyframes, events, gaps
 - [x] `history`, `at` and `diff` read the history without a cluster
 - [x] A namespace restored as it was, after a dry run and a diff
-- [ ] Secrets encrypted, the history sent to S3
+- [x] Secrets encrypted before they are written
+- [ ] The history sent to S3
 
 ## License
 

@@ -39,6 +39,8 @@ type Record struct {
 	Since    time.Time       `json:"since,omitzero"`
 	Types    []ResourceType  `json:"types,omitempty"`
 	Object   json.RawMessage `json:"object,omitempty"`
+	// Sealed holds the object encrypted with age; Object then keeps only what names it.
+	Sealed []byte `json:"sealed,omitempty"`
 }
 
 // ResourceType describes a watched resource, so that the history reads without a cluster.
