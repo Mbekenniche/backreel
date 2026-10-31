@@ -63,6 +63,14 @@ Object Lock and a default retention, so that deleting the cluster, or the histor
 - [x] Measures: latency, throughput, journal size per hour ([report](agent/MEASURES.md)). With its
       journal, a disk keeps 54% of the throughput it has without; the report says where the rest goes
 
+**Phase 3 — the block journal in Kubernetes**
+
+- [ ] The agent on a real disk, its journal cut into segments
+- [ ] A CSI driver that wraps the real one and stacks the agent on each volume
+- [ ] The segments sent to S3, with a `VolumeSnapshot` as keyframe
+- [ ] A volume restored as it was at any instant
+- [ ] The demo on a real cloud cluster
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
