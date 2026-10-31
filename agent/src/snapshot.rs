@@ -31,21 +31,22 @@ fn name(seq: u64, ext: &str) -> String {
 
 /// Copies the disk in `backing` to `dir`. `seq` is the first write the copy may miss,
 /// and `offset` where its record starts in the journal; `upto` is called once the copy
-/// is done and returns the next sequence number then.
+/// is done, makes the journal durable up to then, and returns the next sequence number.
+/// A snapshot thus never points past the durable journal.
 pub fn take(
     backing: &Path,
     dir: &Path,
     seq: u64,
     offset: u64,
     now_ns: impl Fn() -> u64,
-    upto: impl FnOnce() -> u64,
+    upto: impl FnOnce() -> io::Result<u64>,
 ) -> io::Result<Snapshot> {
     let path = dir.join(name(seq, "img"));
     let tmp = dir.join(name(seq, "img.tmp"));
     let started_ns = now_ns();
     copy_sparse(backing, &tmp)?;
     File::open(&tmp)?.sync_data()?;
-    let upto = upto();
+    let upto = upto()?;
     fs::rename(&tmp, &path)?;
     let snap = Snapshot {
         path,
@@ -156,8 +157,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let disk = dir.path().join("disk.img");
         fs::write(&disk, vec![3u8; 8192]).unwrap();
-        let a = take(&disk, dir.path(), 1, 0, || 10, || 1).unwrap();
-        let b = take(&disk, dir.path(), 40, 4096, || 20, || 55).unwrap();
+        let a = take(&disk, dir.path(), 1, 0, || 10, || Ok(1)).unwrap();
+        let b = take(&disk, dir.path(), 40, 4096, || 20, || Ok(55)).unwrap();
         assert_eq!(fs::read(&a.path).unwrap(), vec![3u8; 8192]);
         assert_eq!(list(dir.path()).unwrap(), vec![a, b]);
     }

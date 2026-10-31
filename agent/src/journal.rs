@@ -8,7 +8,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAGIC: u32 = u32::from_le_bytes(*b"BRJ1");
@@ -77,26 +77,58 @@ pub struct Writer {
     end: u64,
     next_seq: u64,
     last_kind: Option<Kind>,
+    scanned: u64,
 }
 
 impl Writer {
     /// Opens the journal in path, creating it if needed. The records after the last
     /// valid one, cut short by a crash, are cut off; the numbering goes on after it.
     pub fn open(path: &Path) -> io::Result<Writer> {
+        Writer::open_from(path, &[])
+    }
+
+    /// Opens the journal like `open`, but reads it only from the latest of `starts`
+    /// that holds. A start is where a record starts and its sequence number, at a point
+    /// where every record before it was durable: it holds when that record is there.
+    /// When none holds, the whole journal is read.
+    pub fn open_from(path: &Path, starts: &[(u64, u64)]) -> io::Result<Writer> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(path)?;
-        let (end, last_seq, last_kind) = scan(&file)?;
+        let len = file.metadata()?.len();
+        let mut starts = starts.to_vec();
+        starts.sort_by_key(|&(_, seq)| std::cmp::Reverse(seq));
+        let mut from = (0, 1);
+        for (offset, seq) in starts {
+            let holds = offset == len
+                || offset < len
+                    && Reader::at(file.try_clone()?, offset)?
+                        .next_record()?
+                        .is_some_and(|rec| rec.header.seq == seq);
+            if holds {
+                from = (offset, seq);
+                break;
+            }
+        }
+        let (end, last, last_kind) = scan(&file, from.0)?;
         file.set_len(end)?;
+        // The cut is durable before anything is appended after it.
+        file.sync_data()?;
         Ok(Writer {
             file,
             end,
-            next_seq: last_seq + 1,
+            next_seq: last.map_or(from.1, |seq| seq + 1),
             last_kind,
+            scanned: end - from.0,
         })
+    }
+
+    /// The bytes of journal read on opening.
+    pub fn scanned(&self) -> u64 {
+        self.scanned
     }
 
     /// The kind of the last valid record found on opening; None for an empty journal.
@@ -139,15 +171,39 @@ impl Writer {
     }
 }
 
-/// Finds the end of the valid records, the last sequence number and the last kind.
-fn scan(file: &File) -> io::Result<(u64, u64, Option<Kind>)> {
-    let mut r = Reader::new(file.try_clone()?);
-    let (mut seq, mut kind) = (0, None);
+/// Finds, from offset on, the end of the valid records, the last sequence number and
+/// the last kind.
+fn scan(file: &File, offset: u64) -> io::Result<(u64, Option<u64>, Option<Kind>)> {
+    let mut r = Reader::at(file.try_clone()?, offset)?;
+    let (mut seq, mut kind) = (None, None);
     while let Some(rec) = r.next_record()? {
-        seq = rec.header.seq;
+        seq = Some(rec.header.seq);
         kind = Some(rec.header.kind);
     }
     Ok((r.offset, seq, kind))
+}
+
+/// The file, next to the journal, that keeps a start for `Writer::open_from`: the place
+/// and number of a FLUSH marker made durable, so that reopening reads only what came
+/// after it. Written often and without sync: one that does not hold is passed over.
+pub fn position_path(journal: &Path) -> PathBuf {
+    journal.with_extension("pos")
+}
+
+pub fn read_position(journal: &Path) -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string(position_path(journal)).ok()?;
+    let field = |k: &str| -> Option<u64> {
+        text.lines()
+            .find_map(|l| l.strip_prefix(k)?.strip_prefix('=')?.parse().ok())
+    };
+    Some((field("offset")?, field("seq")?))
+}
+
+pub fn write_position(journal: &Path, offset: u64, seq: u64) -> io::Result<()> {
+    let path = position_path(journal);
+    let tmp = path.with_extension("pos.tmp");
+    std::fs::write(&tmp, format!("offset={offset}\nseq={seq}\n"))?;
+    std::fs::rename(&tmp, &path)
 }
 
 /// Reads a journal record by record, up to the first one that is incomplete or does
@@ -357,6 +413,54 @@ mod tests {
             std::fs::metadata(&path).unwrap().len(),
             (HEADER_LEN + 4096) as u64
         );
+    }
+
+    /// A journal of ten writes, with where each record starts.
+    fn ten_writes(path: &Path) -> Vec<u64> {
+        let mut w = Writer::open(path).unwrap();
+        let mut starts = vec![];
+        for i in 0..10u64 {
+            starts.push(w.end());
+            let seq = w.take_seq();
+            let (h, d) = write(seq, i * 512, &[i as u8; 512]);
+            w.append(&h, &d).unwrap();
+        }
+        starts
+    }
+
+    #[test]
+    fn reopening_from_a_start_reads_only_the_records_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.bin");
+        let starts = ten_writes(&path);
+        let len = std::fs::metadata(&path).unwrap().len();
+        // Garble everything before the seventh record: reopening from it must not look.
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[..starts[6] as usize].fill(0xff);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let w = Writer::open_from(&path, &[(starts[2], 3), (starts[6], 7)]).unwrap();
+        assert_eq!(w.next_seq(), 11);
+        assert_eq!(w.scanned(), len - starts[6]);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), len, "nothing cut");
+    }
+
+    #[test]
+    fn a_start_that_does_not_hold_is_passed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.bin");
+        let starts = ten_writes(&path);
+        let len = std::fs::metadata(&path).unwrap().len();
+        // A wrong number, a place past the end, then one that holds.
+        let w =
+            Writer::open_from(&path, &[(starts[5], 9), (len + 40, 12), (starts[3], 4)]).unwrap();
+        assert_eq!((w.next_seq(), w.scanned()), (11, len - starts[3]));
+        // None holds: the whole journal is read.
+        let w = Writer::open_from(&path, &[(starts[5], 9)]).unwrap();
+        assert_eq!((w.next_seq(), w.scanned()), (11, len));
+        // A start at the very end: nothing to read, the numbering goes on from it.
+        let w = Writer::open_from(&path, &[(len, 11)]).unwrap();
+        assert_eq!((w.next_seq(), w.scanned()), (11, 0));
     }
 
     #[test]

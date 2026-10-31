@@ -237,7 +237,7 @@ mod tests {
             let backing = self.dir.path().join("backing.img");
             fs::write(&backing, &self.disk).unwrap();
             let (seq, offset, clock) = (self.journal.next_seq(), self.journal.end(), self.clock);
-            snapshot::take(&backing, self.dir.path(), seq, offset, || clock, || seq).unwrap()
+            snapshot::take(&backing, self.dir.path(), seq, offset, || clock, || Ok(seq)).unwrap()
         }
 
         fn out(&self) -> PathBuf {
@@ -305,7 +305,15 @@ mod tests {
         fuzzy[DISK / 2..].copy_from_slice(&before[DISK / 2..]);
         let backing = b.dir.path().join("fuzzy.img");
         fs::write(&backing, &fuzzy).unwrap();
-        snapshot::take(&backing, b.dir.path(), seq, offset, || finished, || upto).unwrap();
+        snapshot::take(
+            &backing,
+            b.dir.path(),
+            seq,
+            offset,
+            || finished,
+            || Ok(upto),
+        )
+        .unwrap();
         random_writes(&mut b, &mut rng, 100);
 
         for (t, truth) in &b.truths {

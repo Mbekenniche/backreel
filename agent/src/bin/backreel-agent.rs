@@ -34,7 +34,7 @@ mod agent {
     use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result};
-    use backreel_agent::journal::{now_ns, Header, Kind, Writer};
+    use backreel_agent::journal::{self, now_ns, Header, Kind, Writer};
     use backreel_agent::{replay, snapshot};
     use clap::Parser;
     use io_uring::{opcode, squeue, types};
@@ -75,6 +75,9 @@ mod agent {
         /// The writes taken but not yet completed: sequence number, and where the record
         /// starts in the journal.
         in_flight: BTreeMap<u64, u64>,
+        /// The last FLUSH marker made durable, with every record before it: where it
+        /// starts in the journal, and its sequence number.
+        durable: Option<(u64, u64)>,
     }
 
     impl Shared {
@@ -191,15 +194,24 @@ mod agent {
             .with_context(|| format!("open {}", args.backing.display()))?;
         let size = backing.metadata()?.len();
 
+        let journal_path = replay::journal_path(&args.journal_dir);
         let journal = if args.no_journal {
             None
         } else {
             let started = Instant::now();
-            let j = Writer::open(&replay::journal_path(&args.journal_dir))
-                .context("open the journal")?;
+            // Read from the last durable FLUSH marker written down, or else from the last
+            // snapshot: a takeover stays short however long the journal grows.
+            let mut starts: Vec<_> = journal::read_position(&journal_path).into_iter().collect();
+            starts.extend(
+                snapshot::list(&args.journal_dir)?
+                    .last()
+                    .map(|s| (s.offset, s.seq)),
+            );
+            let j = Writer::open_from(&journal_path, &starts).context("open the journal")?;
             log::info!(
-                "journal opened at #{} in {} ms",
+                "journal opened at #{}, {} MB read in {} ms",
                 j.next_seq(),
+                j.scanned() >> 20,
                 started.elapsed().as_millis()
             );
             Some(j)
@@ -217,7 +229,7 @@ mod agent {
                     seq,
                     j.end(),
                     now_ns,
-                    || seq,
+                    || Ok(seq),
                 )?;
                 let why = if unclean {
                     ", the last stop was not clean"
@@ -228,10 +240,31 @@ mod agent {
             }
         }
         let journal_fd = journal.as_ref().map(|j| j.file().as_raw_fd());
+        let journal_file = journal.as_ref().map(|j| j.file().try_clone()).transpose()?;
         let shared = Arc::new(Mutex::new(Shared {
             journal,
             in_flight: BTreeMap::new(),
+            durable: None,
         }));
+
+        if !args.no_journal {
+            // Every second, the last durable FLUSH marker is written down for the next
+            // opening of the journal to start from.
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                let mut written = None;
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                    let durable = shared.lock().unwrap().durable;
+                    if let Some((offset, seq)) = durable.filter(|_| durable != written) {
+                        match journal::write_position(&journal_path, offset, seq) {
+                            Ok(()) => written = durable,
+                            Err(e) => log::error!("write the journal position: {e}"),
+                        }
+                    }
+                }
+            });
+        }
 
         if !args.no_journal && !args.snapshot_every.is_zero() {
             let (shared, backing_path, dir, every) = (
@@ -257,7 +290,12 @@ mod agent {
                 if last == Some(next) {
                     continue;
                 }
-                let upto = || shared.lock().unwrap().next_seq();
+                let upto = || {
+                    if let Some(f) = &journal_file {
+                        f.sync_data()?;
+                    }
+                    Ok(shared.lock().unwrap().next_seq())
+                };
                 match snapshot::take(&backing_path, &dir, seq, offset, now_ns, upto) {
                     Ok(s) => {
                         log::info!(
@@ -483,10 +521,10 @@ mod agent {
         if r < 0 {
             return r;
         }
-        {
+        let marker = {
             let mut s = shared.lock().unwrap();
             let j = s.journal.as_mut().unwrap();
-            let seq = j.take_seq();
+            let (seq, at) = (j.take_seq(), j.end());
             let h = Header {
                 kind: Kind::Flush,
                 seq,
@@ -497,7 +535,15 @@ mod agent {
             if j.append(&h, &[]).is_err() {
                 return -libc::EIO;
             }
+            (at, seq)
+        };
+        let r = submit(datasync(2)).await;
+        if r >= 0 {
+            let mut s = shared.lock().unwrap();
+            if !s.durable.is_some_and(|(_, seq)| seq >= marker.1) {
+                s.durable = Some(marker);
+            }
         }
-        submit(datasync(2)).await
+        r
     }
 }
