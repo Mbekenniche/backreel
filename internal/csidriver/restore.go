@@ -117,6 +117,13 @@ func (d *Driver) restore(ctx context.Context, volume string, vc map[string]strin
 	if _, err := os.Stat(p.restored()); err == nil {
 		return nil
 	}
+	// A volume with a journal, here or continued from the bucket, was served already,
+	// here or on another node: restored then.
+	if segs, err := localSegments(p); err != nil {
+		return status.Error(codes.Internal, err.Error())
+	} else if len(segs) > 0 {
+		return nil
+	}
 	if d.bucket == nil {
 		return status.Error(codes.FailedPrecondition, "no bucket to restore from: the node has no --to")
 	}
@@ -181,24 +188,7 @@ func (d *Driver) fetchJournal(ctx context.Context, k keyframe, dir string) (int,
 	if err != nil {
 		return 0, err
 	}
-	type seg struct {
-		name  string
-		first uint64
-	}
-	// In order: the names are, and their numbers are zero-padded.
-	var segs []seg
-	for _, n := range names {
-		num, ok := strings.CutSuffix(n, ".jnl")
-		if ok {
-			num, ok = strings.CutPrefix(num, "seg-")
-		}
-		if !ok {
-			continue
-		}
-		if first, err := strconv.ParseUint(num, 10, 64); err == nil {
-			segs = append(segs, seg{n, first})
-		}
-	}
+	segs := segments(names, ".jnl")
 	i := 0
 	for j, s := range segs {
 		if s.first <= k.Lo {

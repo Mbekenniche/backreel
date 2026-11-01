@@ -229,6 +229,9 @@ func (d *Driver) serveDisk(ctx context.Context, req *csi.NodeStageVolumeRequest,
 		if err := d.wrappedStage(ctx, req, p, block); err != nil {
 			return -1, err
 		}
+		if err := d.continueJournal(ctx, volume, p); err != nil {
+			return -1, status.Errorf(codes.Unavailable, "continue the journal of %s: %v", volume, err)
+		}
 		// A volume to restore is brought to its instant before anything writes to it.
 		if err := d.restore(ctx, volume, req.GetVolumeContext(), p); err != nil {
 			return -1, err

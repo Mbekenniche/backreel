@@ -7,7 +7,10 @@
 # what the disk holds then is what it holds. A durable write after the restart gives a
 # consistent point past the loss. The volume restored there must be the disk itself, byte
 # for byte: B where the disk has A are writes it never had.
-# Runs on the node: node-crash.sh before; kill the node and start it; node-crash.sh after.
+# With FRESH=1, the second half first removes everything the node kept of the volume: lost
+# with its node, the volume comes back on one that never served it, and its journal goes
+# on from the bucket's.
+# Runs on the node: node-crash.sh before; kill the node and start it; [FRESH=1] node-crash.sh after.
 # On a failure, everything is left for a look: kubectl delete namespace backreel-crash.
 set -euo pipefail
 export KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}
@@ -95,6 +98,11 @@ EOF
 after)
   # shellcheck source=/dev/null
   . "$STATE"
+  # Before the volume can be staged again: hostpath serves it only once attached below.
+  if [ "${FRESH:-}" = 1 ]; then
+    sudo rm -rf "/var/lib/backreel/volumes/$vol"
+    echo "all the node kept of $vol removed"
+  fi
   # What a driver made for it does at boot, and hostpath does not: attach the files of
   # its block volumes to loop devices again. It finds the device of a volume by the path
   # of its file in its own container. The node plugin of backreel loads ublk itself.
