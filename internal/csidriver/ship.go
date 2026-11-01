@@ -116,8 +116,8 @@ func (s *shipper) volume(ctx context.Context, name string) error {
 		slog.Info("journal shipped", "volume", name, "segments", shipped, "MiB", bytes>>20, "last", filepath.Base(segs[len(segs)-1]))
 	}
 	// The keyframes are small: the node keeps them too. Each one is also found by its
-	// snapshot, under snapshots/, sent first: the keyframe under the volume tells both
-	// are there.
+	// copy, a snapshot or a clone, under snapshots/, sent first: the keyframe under the
+	// volume tells both are there.
 	keyframes, err := filepath.Glob(filepath.Join(s.volumes, name, "keyframes", "*.json"))
 	if err != nil {
 		return err

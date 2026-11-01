@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 	"strings"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
@@ -92,6 +93,9 @@ func metadata(params map[string]string) map[string]string {
 
 // CreateVolume has the wrapped driver create a block volume. Its journal is made on the
 // node, when the volume is first staged; so is its restore, when its claim asks for one.
+// A clone of a volume in use is a copy of its disk cut while it was written: the copy is
+// a keyframe of the source volume, which the node brings to the first consistent point
+// it serves, as a volume made from a keyframe.
 func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
 	caps, err := blockCapabilities(req.GetVolumeCapabilities())
 	if err != nil {
@@ -103,9 +107,26 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := d.controller.CreateVolume(ctx, req)
-	if err != nil || len(restore) == 0 {
-		return resp, err
+	var resp *csi.CreateVolumeResponse
+	if src := req.GetVolumeContentSource().GetVolume(); src != nil {
+		k, ok, err := d.bracket(ctx, src.GetVolumeId(), req.GetName(), func() (keyframe, error) {
+			var err error
+			if resp, err = d.controller.CreateVolume(ctx, req); err != nil {
+				return keyframe{}, err
+			}
+			return keyframe{Snapshot: resp.GetVolume().GetVolumeId(), Created: time.Now().UTC()}, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			restore = map[string]string{restoreFromKey: k.Snapshot}
+		}
+	} else if resp, err = d.controller.CreateVolume(ctx, req); err != nil {
+		return nil, err
+	}
+	if len(restore) == 0 {
+		return resp, nil
 	}
 	if resp.Volume.VolumeContext == nil {
 		resp.Volume.VolumeContext = map[string]string{}

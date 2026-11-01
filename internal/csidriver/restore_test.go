@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -99,14 +100,18 @@ func TestRestoreOnlyAtAnInstantTheKeyframeRestores(t *testing.T) {
 	}
 }
 
-func TestCreateSnapshotNotesTheEarliestInstant(t *testing.T) {
-	// The node plugin, with the agent of vol-1.
+// servedVolume returns a controller in front of w, and the node plugin that serves vol-1
+// with its agent, which the controller finds through the attachment of vol-1, past one
+// left by a volume deleted since.
+func servedVolume(t *testing.T, w *wrapped) (d, node *Driver) {
+	t.Helper()
+	// A short path: a unix socket path is at most 104 bytes on macOS.
 	state, err := os.MkdirTemp("", "kf")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(state) })
-	node := newDriver(Config{StateDir: state}, nil)
+	node = newDriver(Config{StateDir: state}, nil)
 	var pos atomic.Pointer[position]
 	pos.Store(&position{Durable: 100, Next: 120})
 	fakeAgent(t, node, "vol-1", &pos)
@@ -117,10 +122,7 @@ func TestCreateSnapshotNotesTheEarliestInstant(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The controller, that finds it through the attachment of vol-1, past one left by a
-	// volume deleted since.
-	w := &wrapped{}
-	d := relay(t, w)
+	d = relay(t, w)
 	d.cfg.PluginNamespace, d.cfg.PluginSelector, d.cfg.ControlPort = "kube-system", "app=backreel-csi-node", port
 	pv, gone := "pv-1", "pv-gone"
 	d.kube = kubefake.NewClientset(
@@ -151,10 +153,16 @@ func TestCreateSnapshotNotesTheEarliestInstant(t *testing.T) {
 			Spec:       corev1.PodSpec{NodeName: "node-1"},
 			Status:     corev1.PodStatus{PodIP: host},
 		})
+	return d, node
+}
+
+func TestCreateSnapshotNotesTheEarliestInstant(t *testing.T) {
+	w := &wrapped{}
+	d, _ := servedVolume(t, w)
 	d.dyn = fakeDynamic(volumeSnapshot("kf", nil))
 
 	before := time.Now()
-	_, err = d.CreateSnapshot(context.Background(), &csi.CreateSnapshotRequest{
+	_, err := d.CreateSnapshot(context.Background(), &csi.CreateSnapshotRequest{
 		SourceVolumeId: "vol-1",
 		Name:           "snapshot-uid",
 		Parameters:     map[string]string{"k": "v", snapshotNameKey: "kf", snapshotNamespaceKey: "shop"},
@@ -172,5 +180,68 @@ func TestCreateSnapshotNotesTheEarliestInstant(t *testing.T) {
 	earliest, err := time.Parse(time.RFC3339Nano, vs.GetAnnotations()[earliestKey])
 	if err != nil || earliest.Before(before) || earliest.After(time.Now()) {
 		t.Errorf("earliest instant %v (%v), want one taken during the call", earliest, err)
+	}
+}
+
+func cloneOf(volume string) *csi.CreateVolumeRequest {
+	return &csi.CreateVolumeRequest{
+		Name:               "pvc-copy",
+		VolumeCapabilities: []*csi.VolumeCapability{mountCapability(csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER)},
+		VolumeContentSource: &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
+			Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: volume},
+		}},
+	}
+}
+
+func TestACloneOfAVolumeInUseIsAKeyframe(t *testing.T) {
+	w := &wrapped{volumeID: "vol-2"}
+	d, node := servedVolume(t, w)
+	resp, err := d.CreateVolume(context.Background(), cloneOf("vol-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vc := resp.GetVolume().GetVolumeContext(); vc[restoreFromKey] != "vol-2" || vc[restoreAtKey] != "" {
+		t.Errorf("volume context %v, want the clone brought to the first point of its own keyframe", vc)
+	}
+	var k keyframe
+	p, _ := node.paths("vol-1")
+	if err := readJSON(filepath.Join(p.keyframes(), "pvc-copy.json"), &k); err != nil {
+		t.Fatal(err)
+	}
+	if k.Volume != "vol-1" || k.Snapshot != "vol-2" || k.Lo != 100 || k.Upto != 120 {
+		t.Errorf("keyframe %+v, want one of vol-1 around the copy vol-2, lo 100, upto 120", k)
+	}
+}
+
+func TestACloneOfAVolumeAttachedNowhereIsTheCopy(t *testing.T) {
+	w := &wrapped{volumeID: "vol-2"}
+	d := relay(t, w)
+	d.kube = kubefake.NewClientset()
+	resp, err := d.CreateVolume(context.Background(), cloneOf("vol-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vc := resp.GetVolume().GetVolumeContext(); len(vc) != 0 {
+		t.Errorf("volume context %v, want none: nothing wrote to the volume while it was copied", vc)
+	}
+	if w.created == nil {
+		t.Error("the wrapped driver was not asked for the clone")
+	}
+}
+
+func TestNoInstantForAClone(t *testing.T) {
+	d := relay(t, &wrapped{volumeID: "vol-2"})
+	d.kube = kubefake.NewClientset(&corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "shop", Name: "copy", Annotations: map[string]string{
+			restoreAtKey: time.Now().UTC().Format(time.RFC3339Nano),
+		}},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			DataSource: &corev1.TypedLocalObjectReference{Kind: "PersistentVolumeClaim", Name: "data"},
+		},
+	})
+	req := cloneOf("vol-1")
+	req.Parameters = map[string]string{pvcNameKey: "copy", pvcNamespaceKey: "shop"}
+	if _, err := d.CreateVolume(context.Background(), req); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("err %v, want InvalidArgument: an instant needs a VolumeSnapshot", err)
 	}
 }

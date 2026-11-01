@@ -186,31 +186,21 @@ func (d *Driver) endKeyframe(w http.ResponseWriter, r *http.Request) {
 func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
 	volume, name := req.GetSourceVolumeId(), req.GetName()
 	md := metadata(req.GetParameters())
-	node := ""
-	if d.kube != nil {
+	var resp *csi.CreateSnapshotResponse
+	k, ok, err := d.bracket(ctx, volume, name, func() (keyframe, error) {
 		var err error
-		if node, err = d.pluginOf(ctx, volume); err != nil {
-			return nil, status.Errorf(codes.Unavailable, "find the node of %s: %v", volume, err)
+		if resp, err = d.controller.CreateSnapshot(ctx, req); err != nil {
+			return keyframe{}, err
 		}
-	}
-	if node == "" {
-		slog.Warn("snapshot of a volume attached nowhere: not a keyframe", "volume", volume, "name", name)
-		return d.controller.CreateSnapshot(ctx, req)
-	}
-	base := fmt.Sprintf("http://%s/volumes/%s/keyframes/%s/", node, url.PathEscape(volume), url.PathEscape(name))
-	if _, err := callNode(ctx, base+"begin", nil); err != nil {
-		return nil, status.Errorf(codes.Unavailable, "begin the keyframe of %s: %v", volume, err)
-	}
-	resp, err := d.controller.CreateSnapshot(ctx, req)
+		s := resp.GetSnapshot()
+		return keyframe{Snapshot: s.GetSnapshotId(), Created: s.GetCreationTime().AsTime()}, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	s := resp.GetSnapshot()
-	cut := keyframe{Snapshot: s.GetSnapshotId(), Created: s.GetCreationTime().AsTime()}
-	k, err := callNode(ctx, base+"end", cut)
-	if err != nil {
-		// The CO calls again, the wrapped driver answers with the same snapshot.
-		return nil, status.Errorf(codes.Unavailable, "end the keyframe of %s: %v", volume, err)
+	if !ok {
+		slog.Warn("snapshot of a volume attached nowhere: not a keyframe", "volume", volume, "name", name)
+		return resp, nil
 	}
 	vsNamespace, vsName := md[snapshotNamespaceKey], md[snapshotNameKey]
 	switch {
@@ -225,6 +215,39 @@ func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequ
 		}
 	}
 	return resp, nil
+}
+
+// bracket has cut copy the disk of a volume, between the halves of a keyframe of it that
+// the node serving the volume notes under name: Lo before the copy, Upto after. The name
+// is the one the CO gives the copy, the same across the retries of a call, and the
+// wrapped driver answers a retry with the same copy. Returns false when the volume is
+// attached nowhere: nothing writes to it, and the copy is exact.
+func (d *Driver) bracket(ctx context.Context, volume, name string, cut func() (keyframe, error)) (keyframe, bool, error) {
+	node := ""
+	if d.kube != nil {
+		var err error
+		if node, err = d.pluginOf(ctx, volume); err != nil {
+			return keyframe{}, false, status.Errorf(codes.Unavailable, "find the node of %s: %v", volume, err)
+		}
+	}
+	if node == "" {
+		_, err := cut()
+		return keyframe{}, false, err
+	}
+	base := fmt.Sprintf("http://%s/volumes/%s/keyframes/%s/", node, url.PathEscape(volume), url.PathEscape(name))
+	if _, err := callNode(ctx, base+"begin", nil); err != nil {
+		return keyframe{}, false, status.Errorf(codes.Unavailable, "begin the keyframe of %s: %v", volume, err)
+	}
+	c, err := cut()
+	if err != nil {
+		return keyframe{}, false, err
+	}
+	k, err := callNode(ctx, base+"end", c)
+	if err != nil {
+		// The CO calls again, the wrapped driver answers with the same copy.
+		return keyframe{}, false, status.Errorf(codes.Unavailable, "end the keyframe of %s: %v", volume, err)
+	}
+	return k, true, nil
 }
 
 // annotateKeyframe notes on a VolumeSnapshot the earliest instant its keyframe restores.

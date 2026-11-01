@@ -26,12 +26,15 @@ import (
 //
 // Without the annotation, the claim asks for the snapshot itself. A keyframe, copied
 // while the disk was written, is no state the disk was ever in: its volume is brought to
-// the first consistent point the keyframe serves, the first FLUSH from its upto on.
+// the first consistent point the keyframe serves, the first FLUSH from its upto on. So is
+// a clone of a volume in use: its copy is a keyframe of the source volume, noted under
+// the id of the clone.
 
 const (
 	// restoreAtKey is the annotation of the claim, then a key of the volume's context.
 	restoreAtKey = "backreel.dev/restore-at"
-	// restoreFromKey is the snapshot the volume is made from, in its context.
+	// restoreFromKey is the copy the volume is made from, a snapshot or, for a clone,
+	// the volume itself, in its context: the keyframe is found under its id.
 	restoreFromKey = "backreel.dev/restore-from"
 	// The metadata the provisioner adds to the parameters, with --extra-create-metadata.
 	pvcNameKey      = "csi.storage.k8s.io/pvc/name"
@@ -44,7 +47,8 @@ const (
 // node, it would only fail its pod, again and again.
 func (d *Driver) restoreContext(ctx context.Context, req *csi.CreateVolumeRequest, namespace, name string) (map[string]string, error) {
 	snap := req.GetVolumeContentSource().GetSnapshot()
-	if snap == nil || d.kube == nil || name == "" {
+	clone := req.GetVolumeContentSource().GetVolume()
+	if (snap == nil && clone == nil) || d.kube == nil || name == "" {
 		return nil, nil
 	}
 	pvc, err := d.kube.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
@@ -53,7 +57,7 @@ func (d *Driver) restoreContext(ctx context.Context, req *csi.CreateVolumeReques
 	}
 	at, asked := pvc.Annotations[restoreAtKey]
 	src := pvc.Spec.DataSource
-	if src == nil || src.Kind != "VolumeSnapshot" {
+	if snap == nil || src == nil || src.Kind != "VolumeSnapshot" {
 		if asked {
 			return nil, status.Errorf(codes.InvalidArgument, "claim %s/%s: %s needs a VolumeSnapshot as data source", namespace, name, restoreAtKey)
 		}
@@ -133,7 +137,15 @@ func (d *Driver) restore(ctx context.Context, volume string, vc map[string]strin
 		err = readJSON(kf, &k)
 	}
 	if err != nil {
-		return status.Errorf(codes.FailedPrecondition, "snapshot %s is not a keyframe: %v", snap, err)
+		return status.Errorf(codes.FailedPrecondition, "%s is not a keyframe: %v", snap, err)
+	}
+	if at == "" && k.Lo == k.Upto {
+		// Nothing was written while the copy was cut: it is exact. A FLUSH after it may
+		// never come, from a volume left alone.
+		slog.Info("volume restored", "volume", volume, "from", k.Volume, "keyframe", k.Name, "exact", true)
+		return saveJSON(p.restored(), map[string]string{
+			"source": k.Volume, "keyframe": k.Name, "snapshot": k.Snapshot, "replay": "none: the copy is exact",
+		})
 	}
 	n, err := d.fetchJournal(ctx, k, dir)
 	if err != nil {

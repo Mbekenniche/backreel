@@ -1,6 +1,7 @@
 package csidriver
 
 import (
+	"cmp"
 	"context"
 	"net"
 	"testing"
@@ -21,6 +22,8 @@ type wrapped struct {
 	created     *csi.CreateVolumeRequest
 	validated   *csi.ValidateVolumeCapabilitiesRequest
 	snapshotted *csi.CreateSnapshotRequest
+	// volumeID is the id of the volumes it makes, vol-1 by default.
+	volumeID string
 }
 
 func (w *wrapped) GetPluginCapabilities(context.Context, *csi.GetPluginCapabilitiesRequest) (*csi.GetPluginCapabilitiesResponse, error) {
@@ -54,7 +57,7 @@ func (w *wrapped) ControllerGetCapabilities(context.Context, *csi.ControllerGetC
 
 func (w *wrapped) CreateVolume(_ context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
 	w.created = req
-	return &csi.CreateVolumeResponse{Volume: &csi.Volume{VolumeId: "vol-1", CapacityBytes: req.GetCapacityRange().GetRequiredBytes()}}, nil
+	return &csi.CreateVolumeResponse{Volume: &csi.Volume{VolumeId: cmp.Or(w.volumeID, "vol-1"), CapacityBytes: req.GetCapacityRange().GetRequiredBytes()}}, nil
 }
 
 func (w *wrapped) ValidateVolumeCapabilities(_ context.Context, req *csi.ValidateVolumeCapabilitiesRequest) (*csi.ValidateVolumeCapabilitiesResponse, error) {

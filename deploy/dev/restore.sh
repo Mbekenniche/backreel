@@ -6,7 +6,8 @@
 # unstaged, which ends its journal past every instant. An instant before the first keyframe
 # must be refused, by backreel restore-volume and, for a claim made by hand, when its
 # volume is created. A claim made from the second keyframe without restore-at must hold the
-# first consistent point it serves. For each instant T after the first keyframe, backreel
+# first consistent point it serves, and so must a clone of the volume made under load, at
+# 5/8 of it, from the copy of the disk. For each instant T after the first keyframe, backreel
 # restore-volume makes the claim, from the latest keyframe that restores T. PostgreSQL
 # starts on each claim: every row acknowledged before its instant must be there, none
 # written after it, and pg_amcheck must find the database sound.
@@ -79,6 +80,21 @@ EOF
 # An instant in seconds, as RFC 3339.
 rfc3339() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%S.%6NZ; }
 
+# Checks claim $1, brought to the first consistent point of its keyframe, with its pod $2,
+# asked for at the instant $3, its keyframe copied at about $4: the node notes the point
+# when it restores the volume.
+first_point() {
+  local vol point t took result ok=0
+  kubectl -n "$NS" wait "pod/$2" --for=condition=Ready --timeout=300s >/dev/null || { echo "PostgreSQL did not start"; return 1; }
+  took=$(awk -v a="$3" -v b="$(date +%s.%N)" 'BEGIN { printf "%.1f", b - a }')
+  vol=$(kubectl get pv "$(kubectl -n "$NS" get pvc "$1" -o jsonpath='{.spec.volumeName}')" -o jsonpath='{.spec.csi.volumeHandle}')
+  point=$(sudo cat "/var/lib/backreel/volumes/$vol/restored.json" | sed -n 's/.*FLUSH #[0-9]* (\([^)]*\)).*/\1/p')
+  t=$(date +%s.%N -d "$point")
+  result=$(check "$2" "$t") && ok=1
+  echo "at $point, $(awk -v a="$4" -v t="$t" 'BEGIN { printf "%.3f", t - a }') s after the copy, ready in $took s; $result"
+  [ "$ok" = 1 ]
+}
+
 # Checks the database of pod $1 against the witness at the instant $2, in seconds, and
 # prints what it found: every row acknowledged before it there, none written after it,
 # the database sound.
@@ -122,6 +138,11 @@ echo "$(date -u +%T) keyframe kf-1 ready, restores from $(rfc3339 "$first")"
 sleep $((LOAD / 4))
 second=$(keyframe kf-2)
 echo "$(date -u +%T) keyframe kf-2 ready, restores from $(rfc3339 "$second")"
+sleep $((LOAD / 8))
+cloned=$(date +%s.%N)
+{ claim copy "" "dataSource: {kind: PersistentVolumeClaim, name: data}"; echo ---; pod pg-copy copy; } |
+  kubectl -n "$NS" apply -f - >/dev/null
+echo "$(date -u +%T) clone asked for"
 wait "$bench"
 wait "$witness"
 until=$(date +%s.%N)
@@ -156,21 +177,18 @@ fi
 kubectl -n "$NS" delete pod pg-early --wait=true >/dev/null
 kubectl -n "$NS" delete pvc early --wait=true >/dev/null
 
-# The node notes the consistent point it brought the volume to.
+if result=$(first_point copy pg-copy "$cloned" "$cloned"); then echo "clone under load: $result"; else
+  echo "clone under load: $result"
+  failed=$((failed + 1))
+fi
+kubectl -n "$NS" delete pod pg-copy --wait=true >/dev/null
+kubectl -n "$NS" delete pvc copy --wait=true >/dev/null
+
 started=$(date +%s.%N)
 { claim plain "" "dataSource: {apiGroup: snapshot.storage.k8s.io, kind: VolumeSnapshot, name: kf-2}"
   echo ---; pod pg-plain plain; } | kubectl -n "$NS" apply -f - >/dev/null
-if kubectl -n "$NS" wait pod/pg-plain --for=condition=Ready --timeout=300s >/dev/null; then
-  took=$(awk -v a="$started" -v b="$(date +%s.%N)" 'BEGIN { printf "%.1f", b - a }')
-  vol=$(kubectl get pv "$(kubectl -n "$NS" get pvc plain -o jsonpath='{.spec.volumeName}')" -o jsonpath='{.spec.csi.volumeHandle}')
-  point=$(sudo cat "/var/lib/backreel/volumes/$vol/restored.json" | sed -n 's/.*FLUSH #[0-9]* (\([^)]*\)).*/\1/p')
-  t=$(date +%s.%N -d "$point")
-  if result=$(check pg-plain "$t"); then ok=1; else ok=0; fi
-  echo "kf-2 without restore-at: at $point, $(awk -v a="$second" -v t="$t" 'BEGIN { printf "%.3f", t - a }') s" \
-    "after it restores from, ready in $took s; $result"
-  [ "$ok" = 1 ] || failed=$((failed + 1))
-else
-  echo "kf-2 without restore-at: PostgreSQL did not start"
+if result=$(first_point plain pg-plain "$started" "$second"); then echo "kf-2 without restore-at: $result"; else
+  echo "kf-2 without restore-at: $result"
   failed=$((failed + 1))
 fi
 kubectl -n "$NS" delete pod pg-plain --wait=true >/dev/null

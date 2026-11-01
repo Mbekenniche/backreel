@@ -78,8 +78,8 @@ Object Lock and a default retention, so that deleting the cluster, or the histor
 - [x] `backreel restore-volume CLAIM --at T`: the latest keyframe that restores T is picked, and the new
       claim made from it. An instant no keyframe restores is refused, by the command and, for a claim
       made by hand, when its volume is created
-- [x] A claim made from a keyframe without an instant holds the first consistent point the keyframe
-      serves, not the copy cut while the disk was written
+- [x] A claim made from a keyframe without an instant, or a clone of a volume in use, holds the first
+      consistent point after the copy, not the copy cut while the disk was written
 - [x] The node lost under writes that were never flushed: the volume restored past the loss is the disk,
       byte for byte, and not what the journal had shipped of those writes
 - [ ] The demo on a real cloud cluster
