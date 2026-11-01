@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
@@ -79,35 +80,90 @@ func (d *Driver) agent(volume string) *agent {
 	return d.agents[volume]
 }
 
+// claim is what a staged.json says of a disk, and what the node shows of it.
+type claim struct {
+	staged
+	file string
+	// at is when the volume was last staged; device, whether its block device is there.
+	at     time.Time
+	device bool
+}
+
+// owners sorts the claims of this boot to disks still there: those to take over, one per
+// disk, and those left by volumes the CO is done with. The kernel gives the id of a disk
+// again only once that disk is gone, so of two claims to a disk the older one is stale;
+// so is one whose block device was unpublished. After a restart of the node, the CO
+// stages the volumes again: the claims of another boot are neither.
+func owners(claims []claim, boot string, exists func(int) bool) (owned, stale []claim) {
+	newest := map[int]claim{}
+	for _, c := range claims {
+		switch {
+		case c.Boot != boot || !exists(c.Disk):
+		case !c.device:
+			stale = append(stale, c)
+		default:
+			if n, ok := newest[c.Disk]; !ok || c.at.After(n.at) {
+				if ok {
+					stale = append(stale, n)
+				}
+				newest[c.Disk] = c
+			} else {
+				stale = append(stale, c)
+			}
+		}
+	}
+	for _, c := range newest {
+		owned = append(owned, c)
+	}
+	return owned, stale
+}
+
 // takeOver starts the agents of the volumes staged before the plugin restarted again.
 // Their disks outlived the agents, which died with the plugin, and the kernel holds their
-// I/O until the new agents take them over.
+// I/O until the new agents take them over. A stale claim is removed: taken for true, it
+// would have an agent take over the disk of another volume.
 func (d *Driver) takeOver() error {
 	files, err := filepath.Glob(filepath.Join(d.cfg.StateDir, "volumes", "*", "staged.json"))
 	if err != nil {
 		return err
 	}
-	boot := bootID()
+	var claims []claim
 	for _, f := range files {
-		var s staged
+		c := claim{file: f}
 		b, err := os.ReadFile(f)
 		if err == nil {
-			err = json.Unmarshal(b, &s)
+			err = json.Unmarshal(b, &c.staged)
+		}
+		var info os.FileInfo
+		if err == nil {
+			info, err = os.Stat(f)
+		}
+		var p paths
+		if err == nil {
+			p, err = d.paths(c.Volume)
 		}
 		if err != nil {
 			slog.Warn("skipped a staged volume", "file", f, "err", err)
 			continue
 		}
-		// After a restart of the node, the CO stages the volume again.
-		if s.Boot != boot || !diskExists(s.Disk) {
-			continue
+		_, err = os.Stat(p.device())
+		c.at, c.device = info.ModTime(), err == nil
+		claims = append(claims, c)
+	}
+	owned, stale := owners(claims, bootID(), diskExists)
+	for _, c := range stale {
+		slog.Warn("a staged volume left behind: not taken over", "volume", c.Volume, "disk", c.Disk, "device", c.device)
+		if err := os.Remove(c.file); err != nil {
+			return err
 		}
-		p, err := d.paths(s.Volume)
+	}
+	for _, c := range owned {
+		p, err := d.paths(c.Volume)
 		if err != nil {
 			return err
 		}
-		slog.Info("taking over the disk of a staged volume", "volume", s.Volume, "disk", s.Disk)
-		d.agents[s.Volume] = takeOverAgent(d.cfg.Agent, s.Volume, p, s.Disk)
+		slog.Info("taking over the disk of a staged volume", "volume", c.Volume, "disk", c.Disk)
+		d.agents[c.Volume] = takeOverAgent(d.cfg.Agent, c.Volume, p, c.Disk)
 	}
 	return nil
 }
@@ -151,7 +207,7 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRe
 	if err := os.MkdirAll(target, 0o750); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	if mounted, err := d.mounter.IsMountPoint(target); err != nil {
+	if mounted, err := d.mounter.Interface.IsMountPoint(target); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	} else if mounted {
 		return &csi.NodeStageVolumeResponse{}, nil
@@ -262,9 +318,17 @@ func (d *Driver) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVolu
 	}
 	defer d.lock(volume)()
 
-	// Unmounted while the agent still serves the disk: unmounting writes to it.
-	if err := mount.CleanupMountPoint(target, d.mounter, true); err != nil {
+	// Unmounted while the agent still serves the disk: unmounting writes to it. The
+	// directory stays until all is done, for the CO to remove: gone, it would tell the CO
+	// repeating a call that failed further on that nothing is left to do.
+	mounted, err := d.mounter.Interface.IsMountPoint(target)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, status.Errorf(codes.Internal, "unmount %s: %v", target, err)
+	}
+	if mounted {
+		if err := d.mounter.Unmount(target); err != nil {
+			return nil, status.Errorf(codes.Internal, "unmount %s: %v", target, err)
+		}
 	}
 	if a := d.agent(volume); a != nil {
 		if err := a.stop(ctx); err != nil {
@@ -285,8 +349,11 @@ func (d *Driver) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVolu
 	return &csi.NodeUnstageVolumeResponse{}, nil
 }
 
+// wrappedUnstage has the wrapped driver unpublish and unstage the block device. A volume
+// it no longer knows has nothing left to undo.
 func (d *Driver) wrappedUnstage(ctx context.Context, volume string, p paths) error {
-	if _, err := d.node.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{VolumeId: volume, TargetPath: p.device()}); err != nil {
+	_, err := d.node.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{VolumeId: volume, TargetPath: p.device()})
+	if err != nil && status.Code(err) != codes.NotFound {
 		return err
 	}
 	stages, err := d.wrappedStages(ctx)
@@ -294,7 +361,8 @@ func (d *Driver) wrappedUnstage(ctx context.Context, volume string, p paths) err
 		return err
 	}
 	if stages {
-		if _, err := d.node.NodeUnstageVolume(ctx, &csi.NodeUnstageVolumeRequest{VolumeId: volume, StagingTargetPath: p.wrappedStaging()}); err != nil {
+		_, err := d.node.NodeUnstageVolume(ctx, &csi.NodeUnstageVolumeRequest{VolumeId: volume, StagingTargetPath: p.wrappedStaging()})
+		if err != nil && status.Code(err) != codes.NotFound {
 			return err
 		}
 	}
@@ -346,7 +414,7 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 	} else if err := os.MkdirAll(target, 0o750); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	if mounted, err := d.mounter.IsMountPoint(target); err != nil {
+	if mounted, err := d.mounter.Interface.IsMountPoint(target); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	} else if mounted {
 		return &csi.NodePublishVolumeResponse{}, nil
@@ -372,14 +440,32 @@ func (d *Driver) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpublish
 	return &csi.NodeUnpublishVolumeResponse{}, nil
 }
 
-// writeFile replaces the file at path with b, whole or not at all.
+// writeFile replaces the file at path with b, whole or not at all, and durably: what the
+// node notes must outlive a crash of it. A keyframe lost would be noted again against a
+// snapshot cut before, a restore forgotten be done again over a volume in use.
 func writeFile(path string, b []byte) error {
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		return fmt.Errorf("replace %s: %w", path, err)
 	}
-	return nil
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }

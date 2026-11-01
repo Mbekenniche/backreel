@@ -220,6 +220,13 @@ mod agent {
         let args = Args::parse();
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
         own_mount_namespace()?;
+        // Opened first: an agent that has no disk to serve fails before it touches the
+        // one it was told to take over, which may be another's.
+        let mut backing = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&args.backing)
+            .with_context(|| format!("open {}", args.backing.display()))?;
         if args.recover {
             anyhow::ensure!(
                 args.id >= 0,
@@ -231,11 +238,6 @@ mod agent {
             log::info!("taking over disk {}", args.id);
         }
         std::fs::create_dir_all(&args.journal_dir)?;
-        let mut backing = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&args.backing)
-            .with_context(|| format!("open {}", args.backing.display()))?;
         // The size of a block device is not its length in the metadata.
         let size = backing.seek(SeekFrom::End(0))?;
 
