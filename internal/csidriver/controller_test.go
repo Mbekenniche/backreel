@@ -5,6 +5,7 @@ import (
 	"context"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc"
@@ -67,10 +68,14 @@ func (w *wrapped) ValidateVolumeCapabilities(_ context.Context, req *csi.Validat
 	}, nil
 }
 
+// snapshotCut is when the snapshot of the wrapped driver was cut: the same for every call,
+// as a driver answers a call made again with the same snapshot.
+var snapshotCut = timestamppb.New(time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC))
+
 func (w *wrapped) CreateSnapshot(_ context.Context, req *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
 	w.snapshotted = req
 	return &csi.CreateSnapshotResponse{Snapshot: &csi.Snapshot{
-		SnapshotId: "snap-1", SourceVolumeId: req.GetSourceVolumeId(), CreationTime: timestamppb.Now(), ReadyToUse: true,
+		SnapshotId: "snap-1", SourceVolumeId: req.GetSourceVolumeId(), CreationTime: snapshotCut, ReadyToUse: true,
 	}}, nil
 }
 

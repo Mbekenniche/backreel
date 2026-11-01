@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -48,6 +49,9 @@ const (
 	// earliestKey is the annotation of a VolumeSnapshot that is a keyframe: the earliest
 	// instant a claim made from it can restore its volume at.
 	earliestKey = "backreel.dev/earliest-instant"
+	// keyframeLoKey and keyframeUptoKey keep Lo and Upto of a keyframe in the cluster.
+	keyframeLoKey   = "backreel.dev/keyframe-lo"
+	keyframeUptoKey = "backreel.dev/keyframe-upto"
 	// The metadata the snapshotter adds to the parameters, with --extra-create-metadata.
 	snapshotNameKey      = "csi.storage.k8s.io/volumesnapshot/name"
 	snapshotNamespaceKey = "csi.storage.k8s.io/volumesnapshot/namespace"
@@ -108,6 +112,7 @@ func (d *Driver) keyframePaths(volume, name string) (begun, done string, err err
 
 // beginKeyframe notes Lo before the snapshot is cut. Only the first call of a name does:
 // when the CO calls again, the snapshot may have been cut already, before a Lo taken now.
+// So the body may name the Lo the cluster keeps of a call made on another node.
 func (d *Driver) beginKeyframe(w http.ResponseWriter, r *http.Request) {
 	volume, name := r.PathValue("volume"), r.PathValue("name")
 	begun, done, err := d.keyframePaths(volume, name)
@@ -115,22 +120,27 @@ func (d *Driver) beginKeyframe(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	var kept keyframe
+	_ = json.NewDecoder(r.Body).Decode(&kept)
 	defer d.lock(volume)()
 	var k keyframe
 	if readJSON(done, &k) == nil || readJSON(begun, &k) == nil {
 		writeJSON(w, k)
 		return
 	}
-	pos, err := d.position(volume)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusServiceUnavailable)
-		return
+	k = keyframe{Volume: volume, Name: name, Lo: kept.Lo}
+	if k.Lo == 0 {
+		pos, err := d.position(volume)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		if pos.Durable == 0 {
+			http.Error(w, "nothing is known durable on the disk yet", http.StatusServiceUnavailable)
+			return
+		}
+		k.Lo = pos.Durable
 	}
-	if pos.Durable == 0 {
-		http.Error(w, "nothing is known durable on the disk yet", http.StatusServiceUnavailable)
-		return
-	}
-	k = keyframe{Volume: volume, Name: name, Lo: pos.Durable}
 	if err := saveJSON(begun, k); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -140,7 +150,8 @@ func (d *Driver) beginKeyframe(w http.ResponseWriter, r *http.Request) {
 }
 
 // endKeyframe notes Upto once the snapshot is cut, and keeps the keyframe, which the
-// shipper sends to the bucket.
+// shipper sends to the bucket. The body names the snapshot, and Upto and Earliest when
+// the cluster keeps them from a call made on another node.
 func (d *Driver) endKeyframe(w http.ResponseWriter, r *http.Request) {
 	volume, name := r.PathValue("volume"), r.PathValue("name")
 	begun, done, err := d.keyframePaths(volume, name)
@@ -163,13 +174,16 @@ func (d *Driver) endKeyframe(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "keyframe not begun: "+err.Error(), http.StatusConflict)
 		return
 	}
-	earliest := time.Now().UTC()
-	pos, err := d.position(volume)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusServiceUnavailable)
-		return
+	k.Snapshot, k.Created, k.Upto, k.Earliest = cut.Snapshot, cut.Created, cut.Upto, cut.Earliest
+	if k.Upto == 0 || k.Earliest.IsZero() {
+		earliest := time.Now().UTC()
+		pos, err := d.position(volume)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		k.Upto, k.Earliest = pos.Next, earliest
 	}
-	k.Snapshot, k.Created, k.Upto, k.Earliest = cut.Snapshot, cut.Created, pos.Next, earliest
 	if err := saveJSON(done, k); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -181,13 +195,20 @@ func (d *Driver) endKeyframe(w http.ResponseWriter, r *http.Request) {
 
 // CreateSnapshot has the wrapped driver snapshot its block device. When the volume is
 // attached, the node that serves it notes the snapshot as a keyframe, and its
-// VolumeSnapshot gets the earliest instant it restores at; a volume attached nowhere is
-// not written to, and its snapshot is not a keyframe.
+// VolumeSnapshot keeps it, with the earliest instant it restores at; a volume attached
+// nowhere is not written to, and its snapshot is not a keyframe.
 func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
 	volume, name := req.GetSourceVolumeId(), req.GetName()
 	md := metadata(req.GetParameters())
+	var kp *keep
+	if vsName := md[snapshotNameKey]; vsName != "" && d.dyn != nil {
+		kp = d.keepOnSnapshot(md[snapshotNamespaceKey], vsName)
+	} else {
+		slog.Warn("snapshot of no known VolumeSnapshot: start the snapshotter with --extra-create-metadata",
+			"volume", volume, "name", name)
+	}
 	var resp *csi.CreateSnapshotResponse
-	k, ok, err := d.bracket(ctx, volume, name, func() (keyframe, error) {
+	_, ok, err := d.bracket(ctx, volume, name, kp, func() (keyframe, error) {
 		var err error
 		if resp, err = d.controller.CreateSnapshot(ctx, req); err != nil {
 			return keyframe{}, err
@@ -200,19 +221,6 @@ func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequ
 	}
 	if !ok {
 		slog.Warn("snapshot of a volume attached nowhere: not a keyframe", "volume", volume, "name", name)
-		return resp, nil
-	}
-	vsNamespace, vsName := md[snapshotNamespaceKey], md[snapshotNameKey]
-	switch {
-	case vsName == "":
-		slog.Warn("keyframe of no known VolumeSnapshot: start the snapshotter with --extra-create-metadata",
-			"volume", volume, "name", name)
-	case k.Earliest.IsZero():
-		slog.Warn("keyframe noted by an older node plugin, without its earliest instant", "volume", volume, "name", name)
-	default:
-		if err := d.annotateKeyframe(ctx, vsNamespace, vsName, k); err != nil {
-			return nil, status.Errorf(codes.Unavailable, "note the keyframe on VolumeSnapshot %s/%s: %v", vsNamespace, vsName, err)
-		}
 	}
 	return resp, nil
 }
@@ -222,7 +230,11 @@ func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequ
 // is the one the CO gives the copy, the same across the retries of a call, and the
 // wrapped driver answers a retry with the same copy. Returns false when the volume is
 // attached nowhere: nothing writes to it, and the copy is exact.
-func (d *Driver) bracket(ctx context.Context, volume, name string, cut func() (keyframe, error)) (keyframe, bool, error) {
+//
+// The cluster keeps the halves too, in kp when not nil: Lo before the copy is cut. The
+// node may be gone before it ships the keyframe, and the CO call again with the volume
+// served by another: a Lo taken there after the copy was cut would be wrong.
+func (d *Driver) bracket(ctx context.Context, volume, name string, kp *keep, cut func() (keyframe, error)) (keyframe, bool, error) {
 	node := ""
 	if d.kube != nil {
 		var err error
@@ -234,32 +246,105 @@ func (d *Driver) bracket(ctx context.Context, volume, name string, cut func() (k
 		_, err := cut()
 		return keyframe{}, false, err
 	}
+	var kept keyframe
+	if kp != nil {
+		a, err := kp.annotations(ctx)
+		if err != nil {
+			return keyframe{}, false, status.Errorf(codes.Unavailable, "read the keyframe kept of %s: %v", volume, err)
+		}
+		kept = keptKeyframe(a)
+	}
 	base := fmt.Sprintf("http://%s/volumes/%s/keyframes/%s/", node, url.PathEscape(volume), url.PathEscape(name))
-	if _, err := callNode(ctx, base+"begin", nil); err != nil {
+	begun, err := callNode(ctx, base+"begin", keyframe{Lo: kept.Lo})
+	if err != nil {
 		return keyframe{}, false, status.Errorf(codes.Unavailable, "begin the keyframe of %s: %v", volume, err)
+	}
+	if kp != nil && kept.Lo != begun.Lo {
+		if err := kp.annotate(ctx, map[string]string{keyframeLoKey: strconv.FormatUint(begun.Lo, 10)}); err != nil {
+			return keyframe{}, false, status.Errorf(codes.Unavailable, "keep the keyframe of %s: %v", volume, err)
+		}
 	}
 	c, err := cut()
 	if err != nil {
 		return keyframe{}, false, err
 	}
+	c.Upto, c.Earliest = kept.Upto, kept.Earliest
 	k, err := callNode(ctx, base+"end", c)
 	if err != nil {
 		// The CO calls again, the wrapped driver answers with the same copy.
 		return keyframe{}, false, status.Errorf(codes.Unavailable, "end the keyframe of %s: %v", volume, err)
 	}
+	if kp != nil && (kept.Upto != k.Upto || !kept.Earliest.Equal(k.Earliest)) {
+		if err := kp.annotate(ctx, map[string]string{
+			keyframeUptoKey: strconv.FormatUint(k.Upto, 10),
+			earliestKey:     k.Earliest.UTC().Format(time.RFC3339Nano),
+		}); err != nil {
+			return keyframe{}, false, status.Errorf(codes.Unavailable, "keep the keyframe of %s: %v", volume, err)
+		}
+	}
 	return k, true, nil
 }
 
-// annotateKeyframe notes on a VolumeSnapshot the earliest instant its keyframe restores.
-func (d *Driver) annotateKeyframe(ctx context.Context, namespace, name string, k keyframe) error {
-	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": map[string]string{
-		earliestKey: k.Earliest.UTC().Format(time.RFC3339Nano),
-	}}})
-	if err != nil {
-		return err
+// keep is where the cluster keeps the halves of a keyframe: the annotations of the object
+// its copy is made for.
+type keep struct {
+	annotations func(context.Context) (map[string]string, error)
+	annotate    func(context.Context, map[string]string) error
+}
+
+// keptKeyframe reads what annotations keep of a keyframe: zero for what they do not.
+func keptKeyframe(a map[string]string) keyframe {
+	var k keyframe
+	k.Lo, _ = strconv.ParseUint(a[keyframeLoKey], 10, 64)
+	k.Upto, _ = strconv.ParseUint(a[keyframeUptoKey], 10, 64)
+	k.Earliest, _ = time.Parse(time.RFC3339Nano, a[earliestKey])
+	return k
+}
+
+func annotationsPatch(a map[string]string) ([]byte, error) {
+	return json.Marshal(map[string]any{"metadata": map[string]any{"annotations": a}})
+}
+
+// keepOnSnapshot keeps a keyframe on its VolumeSnapshot.
+func (d *Driver) keepOnSnapshot(namespace, name string) *keep {
+	r := d.dyn.Resource(volumeSnapshots).Namespace(namespace)
+	return &keep{
+		annotations: func(ctx context.Context) (map[string]string, error) {
+			u, err := r.Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				return nil, err
+			}
+			return u.GetAnnotations(), nil
+		},
+		annotate: func(ctx context.Context, a map[string]string) error {
+			patch, err := annotationsPatch(a)
+			if err == nil {
+				_, err = r.Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
+			}
+			return err
+		},
 	}
-	_, err = d.dyn.Resource(volumeSnapshots).Namespace(namespace).Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
-	return err
+}
+
+// keepOnClaim keeps a keyframe on the claim of the clone it is copied for.
+func (d *Driver) keepOnClaim(namespace, name string) *keep {
+	c := d.kube.CoreV1().PersistentVolumeClaims(namespace)
+	return &keep{
+		annotations: func(ctx context.Context) (map[string]string, error) {
+			pvc, err := c.Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				return nil, err
+			}
+			return pvc.Annotations, nil
+		},
+		annotate: func(ctx context.Context, a map[string]string) error {
+			patch, err := annotationsPatch(a)
+			if err == nil {
+				_, err = c.Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
+			}
+			return err
+		},
+	}
 }
 
 // pluginOf returns the address of the control endpoint of the node plugin that serves

@@ -109,7 +109,11 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	}
 	var resp *csi.CreateVolumeResponse
 	if src := req.GetVolumeContentSource().GetVolume(); src != nil {
-		k, ok, err := d.bracket(ctx, src.GetVolumeId(), req.GetName(), func() (keyframe, error) {
+		var kp *keep
+		if name := md[pvcNameKey]; name != "" && d.kube != nil {
+			kp = d.keepOnClaim(md[pvcNamespaceKey], name)
+		}
+		k, ok, err := d.bracket(ctx, src.GetVolumeId(), req.GetName(), kp, func() (keyframe, error) {
 			var err error
 			if resp, err = d.controller.CreateVolume(ctx, req); err != nil {
 				return keyframe{}, err

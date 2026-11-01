@@ -100,10 +100,10 @@ func TestRestoreOnlyAtAnInstantTheKeyframeRestores(t *testing.T) {
 	}
 }
 
-// servedVolume returns a controller in front of w, and the node plugin that serves vol-1
-// with its agent, which the controller finds through the attachment of vol-1, past one
-// left by a volume deleted since.
-func servedVolume(t *testing.T, w *wrapped) (d, node *Driver) {
+// servedVolume returns a controller in front of w, the node plugin that serves vol-1 with
+// its agent, which the controller finds through the attachment of vol-1, past one left by
+// a volume deleted since, and the position the agent answers with.
+func servedVolume(t *testing.T, w *wrapped) (d, node *Driver, pos *atomic.Pointer[position]) {
 	t.Helper()
 	// A short path: a unix socket path is at most 104 bytes on macOS.
 	state, err := os.MkdirTemp("", "kf")
@@ -112,9 +112,9 @@ func servedVolume(t *testing.T, w *wrapped) (d, node *Driver) {
 	}
 	t.Cleanup(func() { os.RemoveAll(state) })
 	node = newDriver(Config{StateDir: state}, nil)
-	var pos atomic.Pointer[position]
+	pos = new(atomic.Pointer[position])
 	pos.Store(&position{Durable: 100, Next: 120})
-	fakeAgent(t, node, "vol-1", &pos)
+	fakeAgent(t, node, "vol-1", pos)
 	srv := httptest.NewServer(node.controlHandler())
 	t.Cleanup(srv.Close)
 	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
@@ -153,12 +153,12 @@ func servedVolume(t *testing.T, w *wrapped) (d, node *Driver) {
 			Spec:       corev1.PodSpec{NodeName: "node-1"},
 			Status:     corev1.PodStatus{PodIP: host},
 		})
-	return d, node
+	return d, node, pos
 }
 
 func TestCreateSnapshotNotesTheEarliestInstant(t *testing.T) {
 	w := &wrapped{}
-	d, _ := servedVolume(t, w)
+	d, _, _ := servedVolume(t, w)
 	d.dyn = fakeDynamic(volumeSnapshot("kf", nil))
 
 	before := time.Now()
@@ -195,7 +195,7 @@ func cloneOf(volume string) *csi.CreateVolumeRequest {
 
 func TestACloneOfAVolumeInUseIsAKeyframe(t *testing.T) {
 	w := &wrapped{volumeID: "vol-2"}
-	d, node := servedVolume(t, w)
+	d, node, _ := servedVolume(t, w)
 	resp, err := d.CreateVolume(context.Background(), cloneOf("vol-1"))
 	if err != nil {
 		t.Fatal(err)
@@ -243,5 +243,82 @@ func TestNoInstantForAClone(t *testing.T) {
 	req.Parameters = map[string]string{pvcNameKey: "copy", pvcNamespaceKey: "shop"}
 	if _, err := d.CreateVolume(context.Background(), req); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("err %v, want InvalidArgument: an instant needs a VolumeSnapshot", err)
+	}
+}
+
+// lose has the node forget its keyframes, as one that took over the volume after the
+// node that noted them was lost, its agent further on.
+func lose(t *testing.T, node *Driver, pos *atomic.Pointer[position]) {
+	t.Helper()
+	p, _ := node.paths("vol-1")
+	if err := os.RemoveAll(p.keyframes()); err != nil {
+		t.Fatal(err)
+	}
+	pos.Store(&position{Durable: 300, Next: 320})
+}
+
+func noted(t *testing.T, node *Driver, name string) keyframe {
+	t.Helper()
+	var k keyframe
+	p, _ := node.paths("vol-1")
+	if err := readJSON(filepath.Join(p.keyframes(), name+".json"), &k); err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func TestASnapshotCalledAgainElsewhereKeepsItsKeyframe(t *testing.T) {
+	w := &wrapped{}
+	d, node, pos := servedVolume(t, w)
+	d.dyn = fakeDynamic(volumeSnapshot("kf", nil))
+	req := &csi.CreateSnapshotRequest{
+		SourceVolumeId: "vol-1",
+		Name:           "snapshot-uid",
+		Parameters:     map[string]string{snapshotNameKey: "kf", snapshotNamespaceKey: "shop"},
+	}
+	if _, err := d.CreateSnapshot(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	first := noted(t, node, "snapshot-uid")
+	vs, err := d.dyn.Resource(volumeSnapshots).Namespace("shop").Get(context.Background(), "kf", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kept := keptKeyframe(vs.GetAnnotations()); kept.Lo != 100 || kept.Upto != 120 || !kept.Earliest.Equal(first.Earliest) {
+		t.Errorf("kept %+v, want lo 100, upto 120 and the earliest instant of %+v", kept, first)
+	}
+
+	lose(t, node, pos)
+	req.Parameters = map[string]string{snapshotNameKey: "kf", snapshotNamespaceKey: "shop"}
+	if _, err := d.CreateSnapshot(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if again := noted(t, node, "snapshot-uid"); again != first {
+		t.Errorf("keyframe noted again %+v, want the first %+v", again, first)
+	}
+}
+
+func TestACloneCalledAgainElsewhereKeepsItsKeyframe(t *testing.T) {
+	w := &wrapped{volumeID: "vol-2"}
+	d, node, pos := servedVolume(t, w)
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Namespace: "shop", Name: "copy"}}
+	if _, err := d.kube.CoreV1().PersistentVolumeClaims("shop").Create(context.Background(), pvc, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	clone := func() *csi.CreateVolumeRequest {
+		req := cloneOf("vol-1")
+		req.Parameters = map[string]string{pvcNameKey: "copy", pvcNamespaceKey: "shop"}
+		return req
+	}
+	if _, err := d.CreateVolume(context.Background(), clone()); err != nil {
+		t.Fatal(err)
+	}
+	first := noted(t, node, "pvc-copy")
+	lose(t, node, pos)
+	if _, err := d.CreateVolume(context.Background(), clone()); err != nil {
+		t.Fatal(err)
+	}
+	if again := noted(t, node, "pvc-copy"); again.Lo != 100 || again.Upto != 120 || !again.Earliest.Equal(first.Earliest) {
+		t.Errorf("keyframe noted again %+v, want lo 100, upto 120 and the earliest instant of %+v", again, first)
 	}
 }

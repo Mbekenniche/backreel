@@ -58,14 +58,16 @@ metadata:
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: backreel-csi-plugins}
 subjects: [{kind: ServiceAccount, name: backreel-csi, namespace: kube-system}]
 ---
-# The controller notes on each VolumeSnapshot of a volume in use the earliest instant it
-# restores, and reads it back when a claim made from it asks for an instant.
+# The controller keeps each keyframe in the cluster, on the VolumeSnapshot or the claim of
+# the clone it is copied for, with the earliest instant it restores; it reads it back when
+# a claim made from it asks for an instant, or when a call is made again.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: backreel-csi-keyframes
 rules:
   - {apiGroups: [snapshot.storage.k8s.io], resources: [volumesnapshots], verbs: [get, patch]}
+  - {apiGroups: [""], resources: [persistentvolumeclaims], verbs: [get, patch]}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
