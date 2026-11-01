@@ -204,6 +204,38 @@ func (a *agent) stop(ctx context.Context) error {
 	}
 }
 
+// ublkControl is the device the agents add their disks through, there once the kernel
+// has ublk_drv.
+const ublkControl = "/dev/ublk-control"
+
+// loadUblk loads ublk_drv when the node has not: nothing is served without it. The
+// module ships with the kernel, on Ubuntu in linux-modules-extra.
+func loadUblk() error {
+	if _, err := os.Stat(ublkControl); err == nil {
+		return nil
+	}
+	if out, err := exec.Command("modprobe", "ublk_drv").CombinedOutput(); err != nil {
+		if msg := strings.TrimSpace(string(out)); msg != "" {
+			err = fmt.Errorf("%w: %s", err, msg)
+		}
+		return fmt.Errorf("load ublk_drv, which comes with the kernel (on Ubuntu, linux-modules-extra-%s): %w", kernelRelease(), err)
+	}
+	// The device appears once the module is loaded; a little later through udev.
+	for range 50 {
+		if _, err := os.Stat(ublkControl); err == nil {
+			slog.Info("ublk_drv loaded")
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("ublk_drv loaded, and still no %s", ublkControl)
+}
+
+func kernelRelease() string {
+	b, _ := os.ReadFile("/proc/sys/kernel/osrelease")
+	return strings.TrimSpace(string(b))
+}
+
 // diskExists tells whether ublk device id is there, served or held by the kernel.
 func diskExists(id int) bool {
 	_, err := os.Stat(fmt.Sprintf("/sys/class/ublk-char/ublkc%d", id))

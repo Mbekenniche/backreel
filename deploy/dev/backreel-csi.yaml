@@ -173,6 +173,8 @@ spec:
             - {name: state-dir, mountPath: /var/lib/backreel}
             # The ublk disks appear in the /dev of the node.
             - {name: dev-dir, mountPath: /dev}
+            # The modules of the node's kernel, to load ublk_drv when it is not.
+            - {name: modules-dir, mountPath: /lib/modules, readOnly: true}
         - name: node-driver-registrar
           image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.0
           args:
@@ -194,6 +196,8 @@ spec:
           hostPath: {path: /var/lib/backreel, type: DirectoryOrCreate}
         - name: dev-dir
           hostPath: {path: /dev, type: Directory}
+        - name: modules-dir
+          hostPath: {path: /lib/modules, type: Directory}
         - name: registration-dir
           hostPath: {path: /var/lib/kubelet/plugins_registry, type: Directory}
 ---

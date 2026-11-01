@@ -95,10 +95,9 @@ EOF
 after)
   # shellcheck source=/dev/null
   . "$STATE"
-  # What a node and a driver made for it do at boot, and this bench does not: load ublk,
-  # and attach the files of the hostpath block volumes to loop devices again.
-  # hostpath finds the device of a volume by the path of its file in its own container.
-  sudo modprobe ublk_drv
+  # What a driver made for it does at boot, and hostpath does not: attach the files of
+  # its block volumes to loop devices again. It finds the device of a volume by the path
+  # of its file in its own container. The node plugin of backreel loads ublk itself.
   hostpath="kubectl -n default exec csi-hostpathplugin-0 -c hostpath --"
   kubectl -n default wait pod/csi-hostpathplugin-0 --for=condition=Ready --timeout=300s >/dev/null
   for id in $($hostpath ls /csi-data-dir | grep -v '\.'); do

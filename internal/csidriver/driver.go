@@ -114,6 +114,10 @@ func New(cfg Config) (*Driver, error) {
 		}
 	}
 	if cfg.Node {
+		if err := loadUblk(); err != nil {
+			conn.Close()
+			return nil, err
+		}
 		if err := d.takeOver(); err != nil {
 			conn.Close()
 			return nil, err
