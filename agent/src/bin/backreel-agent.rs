@@ -12,6 +12,11 @@
 //! The disk outlives the agent: when the agent dies, the kernel holds the I/O of the
 //! disk, and an agent started with --recover takes the disk over and gets the requests
 //! the dead one left unfinished again. A clean stop ends the journal with a STOP marker.
+//!
+//! When the disk went away without a clean stop, as when its node crashed, the journal
+//! and the disk may each hold writes the other lacks. Before a write goes to the disk,
+//! its regions are marked in dirty.map; the next agent writes what the marked regions
+//! hold to the journal again before it serves the disk.
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -38,6 +43,7 @@ mod agent {
     use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result};
+    use backreel_agent::dirty::{self, Dirty};
     use backreel_agent::journal::{self, now_ns, Full, Header, Kind, Place, Writer};
     use backreel_agent::snapshot;
     use clap::Parser;
@@ -105,7 +111,13 @@ mod agent {
         full: Vec<Full>,
         /// Every write before it is durable on the backing device; 0 while unknown.
         durable: u64,
+        /// The regions of the disk that may differ from what the journal says.
+        dirty: Option<Dirty>,
     }
+
+    /// How long a region stays marked after its last write, once synced: the regions in
+    /// use are not marked again, with a sync, at each write.
+    const IDLE: Duration = Duration::from_secs(5);
 
     impl Shared {
         fn next_seq(&self) -> u64 {
@@ -227,7 +239,7 @@ mod agent {
         // The size of a block device is not its length in the metadata.
         let size = backing.seek(SeekFrom::End(0))?;
 
-        let journal = if args.no_journal {
+        let mut journal = if args.no_journal {
             None
         } else {
             let started = Instant::now();
@@ -243,31 +255,47 @@ mod agent {
             );
             Some(j)
         };
-        // The disk is not served yet, so a snapshot now is exact. One is needed when there
-        // is none, and after an agent that stopped without a STOP marker and whose disk was
-        // not taken over: the disk file may then lack writes that the journal holds.
-        if let Some(j) = &journal {
-            let unclean = !args.recover && j.last_kind().is_some_and(|k| k != Kind::Stop);
-            if unclean && args.no_snapshots {
-                log::warn!(
-                    "the last stop was not clean: the journal may hold writes the disk lacks"
-                );
-            }
-            if !args.no_snapshots && (unclean || snapshot::list(&args.journal_dir)?.is_empty()) {
-                let seq = j.next_seq();
-                let s = snapshot::take(&args.backing, &args.journal_dir, seq, now_ns, || Ok(seq))?;
-                let why = if unclean {
-                    ", the last stop was not clean"
-                } else {
-                    ""
+        let mut dirty = match &journal {
+            Some(_) => Some(Dirty::open(&args.journal_dir, size).context("open dirty.map")?),
+            None => None,
+        };
+        // A disk that went away without a clean stop, and that no agent took over: the
+        // journal is brought to what the disk holds before anything is served.
+        let mut corrected = false;
+        if let (Some(j), Some(d)) = (journal.as_mut(), dirty.as_mut()) {
+            let unclean = !args.recover
+                && match j.last_kind() {
+                    Some(Kind::Stop) => false,
+                    Some(_) => true,
+                    // Every record lost: only marks tell that anything was written.
+                    None => !d.marked().is_empty(),
                 };
-                log::info!("exact snapshot {}{why}", s.path.display());
+            if unclean {
+                let started = Instant::now();
+                let (regions, bytes) =
+                    dirty::correct(d, &backing, j).context("write the dirty regions")?;
+                log::info!(
+                    "the last stop was not clean: {regions} dirty regions ({} MiB) of the disk written to the journal again in {} ms",
+                    bytes >> 20,
+                    started.elapsed().as_millis()
+                );
+                corrected = true;
             }
         }
-        // After a clean stop the disk was synced, and so it is when nothing was written. After
-        // an agent that died, nothing tells until the first FLUSH.
+        // The disk is not served yet, so a snapshot now is exact.
+        if let Some(j) = &journal {
+            if !args.no_snapshots && snapshot::list(&args.journal_dir)?.is_empty() {
+                let seq = j.next_seq();
+                let s = snapshot::take(&args.backing, &args.journal_dir, seq, now_ns, || Ok(seq))?;
+                log::info!("exact snapshot {}", s.path.display());
+            }
+        }
+        // After a clean stop the disk was synced, and so it is when nothing was written or
+        // the journal was just brought to it. After an agent that died, nothing tells
+        // until the first FLUSH.
         let durable = journal.as_ref().map_or(0, |j| match j.last_kind() {
             None | Some(Kind::Stop) => j.next_seq(),
+            _ if corrected => j.next_seq(),
             _ => 0,
         });
         let shared = Arc::new(Mutex::new(Shared {
@@ -276,6 +304,7 @@ mod agent {
             unwritten: BTreeSet::new(),
             full: Vec::new(),
             durable,
+            dirty,
         }));
 
         if let Some(path) = &args.control_socket {
@@ -329,6 +358,21 @@ mod agent {
                     .unwrap()
                     .full
                     .retain(|f| !closed.contains(&f.path));
+            });
+        }
+
+        if !args.no_journal {
+            // The regions synced and left alone are unmarked, now and then.
+            let shared = shared.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let mut guard = shared.lock().unwrap();
+                let s = &mut *guard;
+                if let Some(d) = s.dirty.as_mut() {
+                    if let Err(e) = d.clear(s.durable, IDLE.as_nanos() as u64) {
+                        log::error!("unmark the regions: {e}");
+                    }
+                }
             });
         }
 
@@ -464,6 +508,9 @@ mod agent {
             }
             j.close()?;
         }
+        if let Some(d) = s.dirty.as_mut() {
+            d.clear_all()?;
+        }
         // A disk taken over is not removed with its control, as one added is.
         if args.recover {
             ctrl.del_dev()?;
@@ -527,11 +574,15 @@ mod agent {
             r
         }
 
-        /// Takes a sequence number and reserves the place of a record of `len` bytes.
+        /// Takes a sequence number and reserves the place of a record of `len` bytes. The
+        /// regions of a write are marked first, before it can go to the disk.
         fn take(&self, kind: Kind, offset: u64, len: u32) -> io::Result<(Header, Place)> {
             let mut guard = self.shared.lock().unwrap();
             let s = &mut *guard;
             let j = s.journal.as_mut().unwrap();
+            if let (Kind::Write, Some(d)) = (kind, s.dirty.as_mut()) {
+                d.write(j.next_seq(), offset, len as u64)?;
+            }
             let h = Header {
                 kind,
                 seq: j.next_seq(),

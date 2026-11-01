@@ -80,6 +80,8 @@ Object Lock and a default retention, so that deleting the cluster, or the histor
       made by hand, when its volume is created
 - [x] A claim made from a keyframe without an instant holds the first consistent point the keyframe
       serves, not the copy cut while the disk was written
+- [x] The node lost under writes that were never flushed: the volume restored past the loss is the disk,
+      byte for byte, and not what the journal had shipped of those writes
 - [ ] The demo on a real cloud cluster
 
 ## License
