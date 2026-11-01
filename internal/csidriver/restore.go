@@ -154,7 +154,8 @@ func (d *Driver) restore(ctx context.Context, volume string, vc map[string]strin
 			"source": k.Volume, "keyframe": k.Name, "snapshot": k.Snapshot, "replay": "none: the copy is exact",
 		})
 	}
-	n, err := d.fetchJournal(ctx, k, dir)
+	instant, _ := time.Parse(time.RFC3339Nano, at)
+	n, held, err := d.fetchJournal(ctx, k, instant, dir)
 	if err != nil {
 		return status.Errorf(codes.Unavailable, "fetch the journal of %s: %v", k.Volume, err)
 	}
@@ -173,20 +174,21 @@ func (d *Driver) restore(ctx context.Context, volume string, vc map[string]strin
 		return status.Errorf(codes.Unavailable, "replay the journal of %s at %s: %v: %s", k.Volume, at, err, report)
 	}
 	slog.Info("volume restored", "volume", volume, "from", k.Volume, "keyframe", k.Name, "at", at,
-		"segments", n, "took", time.Since(start), "replay", report)
+		"segments", n, "of", held, "took", time.Since(start), "replay", report)
 	return saveJSON(p.restored(), map[string]string{
 		"source": k.Volume, "keyframe": k.Name, "snapshot": k.Snapshot, "at": at, "replay": report,
 	})
 }
 
 // fetchJournal downloads to dir the segments of the keyframe's volume from the one that
-// holds its lo on, and returns how many. The whole journal after it comes along: what
-// lies past the instant is not known before reading it.
-func (d *Driver) fetchJournal(ctx context.Context, k keyframe, dir string) (int, error) {
+// holds its lo on, up to the one where the replay to the instant at, or to the first
+// point of the keyframe when at is zero, ends. Returns how many, and of how many from lo
+// on.
+func (d *Driver) fetchJournal(ctx context.Context, k keyframe, at time.Time, dir string) (int, int, error) {
 	src := d.bucket.Within("volumes/" + url.PathEscape(k.Volume))
 	names, err := src.Names(ctx)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	segs := segments(names, ".jnl")
 	i := 0
@@ -196,12 +198,20 @@ func (d *Driver) fetchJournal(ctx context.Context, k keyframe, dir string) (int,
 		}
 	}
 	if len(segs) == 0 || segs[i].first > k.Lo {
-		return 0, fmt.Errorf("the bucket holds no segment with #%d", k.Lo)
+		return 0, 0, fmt.Errorf("the bucket holds no segment with #%d", k.Lo)
 	}
+	n := 0
 	for _, s := range segs[i:] {
-		if err := src.Get(ctx, s.name, filepath.Join(dir, s.name)); err != nil {
-			return 0, err
+		path := filepath.Join(dir, s.name)
+		if err := src.Get(ctx, s.name, path); err != nil {
+			return 0, 0, err
+		}
+		n++
+		if ends, err := replayEnds(path, k, at); err != nil {
+			return 0, 0, err
+		} else if ends {
+			break
 		}
 	}
-	return len(segs) - i, nil
+	return n, len(segs) - i, nil
 }
