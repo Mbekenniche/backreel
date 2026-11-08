@@ -31,10 +31,11 @@ cluster does not delete its past.
 ```mermaid
 flowchart LR
   api[API server] -- watch --> rec[backreel record]
-  pod[Pod] --> ublk["/dev/ublkbN"] --> agent[backreel-agent] --> disk[(Real disk)]
-  rec -- segments --> s3[(S3, Object Lock)]
-  agent -- journal segments --> s3
-  s3 --> rst[backreel restore<br/>backreel restore-volume] --> api
+  pod[Pod] -- writes --> agent[backreel-agent<br/>ublk device]
+  agent --> disk[(Real disk)]
+  rec -- segments --> s3[(S3<br/>Object Lock)]
+  agent -- journal --> s3
+  s3 --> rst[backreel restore<br/>backreel restore-volume]
 ```
 
 - **Object recorder** (Go). Watches every resource type, CRDs included, through the Kubernetes API,
